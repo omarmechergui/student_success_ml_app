@@ -1,0 +1,102 @@
+{
+  "mode": "midterm",
+  "selected_model": "LogReg_L2_C0.3_Bal",
+  "failure_threshold": 0.5,
+  "constraints_met_fail_recall_ge_055_fpr_le_035": true,
+  "n_training_rows": 395,
+  "feature_columns": [
+    "school",
+    "sex",
+    "age",
+    "address",
+    "famsize",
+    "Pstatus",
+    "Medu",
+    "Fedu",
+    "Mjob",
+    "Fjob",
+    "reason",
+    "guardian",
+    "traveltime",
+    "studytime",
+    "failures",
+    "schoolsup",
+    "famsup",
+    "paid",
+    "activities",
+    "nursery",
+    "higher",
+    "internet",
+    "romantic",
+    "famrel",
+    "freetime",
+    "goout",
+    "Dalc",
+    "Walc",
+    "health",
+    "absences",
+    "G1"
+  ],
+  "excluded_columns": [
+    "G2",
+    "G3"
+  ],
+  "classes": [
+    0,
+    1
+  ],
+  "parity_verified": true,
+  "g1_assumption": "Requires First Period Grade (G1, 0-20) available at mid-term; G2 and G3 excluded.",
+  "top_permutation_importance_roc_auc": [
+    {
+      "feature": "G1",
+      "mean_importance": 0.3893,
+      "std": 0.0342
+    },
+    {
+      "feature": "Walc",
+      "mean_importance": 0.0158,
+      "std": 0.0029
+    },
+    {
+      "feature": "age",
+      "mean_importance": 0.015,
+      "std": 0.0036
+    },
+    {
+      "feature": "romantic",
+      "mean_importance": 0.0091,
+      "std": 0.0025
+    },
+    {
+      "feature": "Fjob",
+      "mean_importance": 0.0075,
+      "std": 0.0023
+    },
+    {
+      "feature": "goout",
+      "mean_importance": 0.007,
+      "std": 0.0019
+    },
+    {
+      "feature": "absences",
+      "mean_importance": 0.0065,
+      "std": 0.0018
+    },
+    {
+      "feature": "reason",
+      "mean_importance": 0.0054,
+      "std": 0.0015
+    },
+    {
+      "feature": "famrel",
+      "mean_importance": 0.0047,
+      "std": 0.0022
+    },
+    {
+      "feature": "Mjob",
+      "mean_importance": 0.0042,
+      "std": 0.0017
+    }
+  ]
+}

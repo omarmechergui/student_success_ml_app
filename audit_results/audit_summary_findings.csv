@@ -1,0 +1,9 @@
+Area,Status,Detail
+Dataset Structure,PASS,"790 rows, 33 cols, 0 domain violations"
+Missing Values,PASS,0 total missing cells
+Exact Duplicates,WARNING,6 exact duplicate rows (0.76%)
+Feature-Only Duplicates,WARNING,16 rows share identical 30 early features (2.03%)
+Target Distribution,PASS,"Success: 515 (65.19%), Failure: 275 (34.81%)"
+Original 395-Row File,UNKNOWN,Standalone 395-row CSV not present on disk; compared rows 0..394 vs 395..789 internally
+Pipeline Data Leakage,PASS,G1/G2/G3 excluded from X; leakage_cols_in_X=[]
+Train/Test Overlap,WARNING,3 test rows (1.9%) match training features

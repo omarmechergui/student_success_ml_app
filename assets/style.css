@@ -1,0 +1,150 @@
+/* Minimal, clean, beginner-friendly light theme for Student Success Predictor */
+
+.stApp {
+    background-color: #FFFFFF;
+    color: #0F172A;
+}
+
+/* Simple header block (no gradients, subtle border, rounded corners) */
+.hero-card {
+    background-color: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-left: 4px solid #1D4ED8;
+    border-radius: 12px;
+    padding: 1.5rem 1.75rem;
+    margin-bottom: 1.25rem;
+}
+
+.hero-card h1 {
+    color: #0F172A;
+    font-size: 1.85rem;
+    font-weight: 700;
+    margin: 0 0 0.5rem 0;
+}
+
+.hero-card p {
+    color: #334155;
+    font-size: 1.05rem;
+    margin: 0;
+    line-height: 1.5;
+}
+
+/* Simple KPI / stat cards */
+.stat-card {
+    background-color: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-radius: 10px;
+    padding: 1rem 1.2rem;
+    margin-bottom: 0.75rem;
+}
+
+.stat-label {
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: #475569;
+    margin-bottom: 0.25rem;
+}
+
+.stat-value {
+    font-size: 1.65rem;
+    font-weight: 700;
+    color: #0F172A;
+    line-height: 1.2;
+}
+
+.stat-value.blue {
+    color: #1D4ED8;
+}
+
+.stat-value.green {
+    color: #15803D;
+}
+
+.stat-value.amber {
+    color: #B45309;
+}
+
+/* Step cards on Home */
+.step-box {
+    background-color: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 10px;
+    padding: 1.1rem 1.2rem;
+    height: 100%;
+}
+
+.step-number {
+    display: inline-block;
+    background-color: #EFF6FF;
+    color: #1D4ED8;
+    font-weight: 700;
+    font-size: 0.85rem;
+    padding: 0.2rem 0.6rem;
+    border-radius: 999px;
+    margin-bottom: 0.5rem;
+}
+
+.step-title {
+    font-weight: 700;
+    color: #0F172A;
+    font-size: 1rem;
+    margin-bottom: 0.3rem;
+}
+
+.step-desc {
+    color: #475569;
+    font-size: 0.92rem;
+    line-height: 1.45;
+}
+
+/* Chart explanation card */
+.insight-box {
+    background-color: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-radius: 10px;
+    padding: 0.9rem 1.1rem;
+    margin-top: 0.5rem;
+    margin-bottom: 1.25rem;
+    color: #334155;
+    font-size: 0.94rem;
+    line-height: 1.5;
+}
+
+/* Prediction outcome cards */
+.outcome-pass {
+    background-color: #F0FDF4;
+    border: 1px solid #BBF7D0;
+    border-left: 5px solid #16A34A;
+    border-radius: 12px;
+    padding: 1.25rem 1.4rem;
+    margin-bottom: 1rem;
+}
+
+.outcome-risk {
+    background-color: #FFF7ED;
+    border: 1px solid #FED7AA;
+    border-left: 5px solid #EA580C;
+    border-radius: 12px;
+    padding: 1.25rem 1.4rem;
+    margin-bottom: 1rem;
+}
+
+.outcome-title {
+    font-size: 1.35rem;
+    font-weight: 700;
+    color: #0F172A;
+    margin: 0 0 0.35rem 0;
+}
+
+.outcome-prob {
+    font-size: 1.05rem;
+    font-weight: 600;
+    color: #334155;
+    margin: 0;
+}
+
+/* Sidebar */
+section[data-testid="stSidebar"] {
+    background-color: #F8FAFC;
+    border-right: 1px solid #E2E8F0;
+}
