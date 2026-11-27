@@ -1,0 +1,230 @@
+"""
+FastAPI REST API for the Student Success Predictor React Frontend.
+
+Run from `student_success_ml_app`:
+    python -m uvicorn backend.main:app --reload --port 8000
+"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+from backend.database import (
+    DatabaseUnavailableError,
+    InvalidPredictionIdError,
+    InvalidQueryParameterError,
+    PersistenceValidationError,
+)
+from backend.service import MLBackendState, ModelNotFoundError
+from src.data_loader import DatasetValidationError
+from src.predict import InputValidationError
+
+_state: MLBackendState | None = None
+
+
+def get_state() -> MLBackendState:
+    """Lazy/lifespan accessor for the initialized MLBackendState."""
+    global _state
+    if _state is None:
+        _state = MLBackendState()
+    return _state
+
+
+def set_state(state: MLBackendState | None) -> None:
+    """Allow isolated tests to swap or reset backend state cleanly."""
+    global _state
+    _state = state
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    get_state()
+    yield
+    if _state is not None:
+        _state.db.close()
+
+
+app = FastAPI(
+    title="Student Success Predictor API",
+    version="1.0.0",
+    description="REST API wrapping the verified Python Scikit-learn ML pipeline.",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class PredictRequest(BaseModel):
+    mode: str = Field(default="early", description="'early' or 'midterm'")
+    model_name: str | None = Field(default=None, description="Optional comparison model name for early mode")
+    features: dict[str, Any] = Field(..., description="Student feature dictionary matching schema")
+
+
+@app.get("/api/health")
+def api_health() -> dict[str, Any]:
+    try:
+        return get_state().get_health()
+    except DatasetValidationError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/database/status")
+def api_database_status(reconnect: bool = Query(default=False)) -> dict[str, Any]:
+    return get_state().get_database_status(reconnect=reconnect)
+
+
+@app.get("/api/dashboard")
+def api_dashboard() -> dict[str, Any]:
+    return get_state().get_dashboard_data()
+
+
+@app.get("/api/dataset/overview")
+def api_dataset_overview() -> dict[str, Any]:
+    return get_state().get_dataset_overview()
+
+
+@app.get("/api/dataset/preview")
+def api_dataset_preview(
+    outcome: str = Query(default="All", pattern="^(All|Passed|Failed)$"),
+    search: str = Query(default=""),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    return get_state().get_dataset_preview(outcome=outcome, search=search, limit=limit, offset=offset)
+
+
+@app.get("/api/models/metrics")
+def api_models_metrics() -> dict[str, Any]:
+    return get_state().get_model_comparison()
+
+
+@app.get("/api/models/comparison")
+def api_models_comparison() -> dict[str, Any]:
+    return get_state().get_model_comparison()
+
+
+@app.get("/api/models/{model_name}/evaluation")
+def api_model_evaluation(
+    model_name: str,
+    threshold: float | None = Query(default=None, gt=0.0, lt=1.0),
+) -> dict[str, Any]:
+    try:
+        return get_state().get_model_evaluation(model_name, threshold=threshold)
+    except ModelNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/features")
+def api_features(mode: str = Query(default="early")) -> dict[str, Any]:
+    try:
+        return get_state().get_feature_schema_payload(mode=mode)
+    except InputValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/predict")
+def api_predict(payload: PredictRequest) -> dict[str, Any]:
+    try:
+        return get_state().predict(
+            features=payload.features,
+            mode=payload.mode,
+            model_name=payload.model_name,
+        )
+    except (InputValidationError, PersistenceValidationError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ModelNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/predictions/stats")
+def api_prediction_stats() -> dict[str, Any]:
+    return get_state().get_prediction_stats()
+
+
+@app.get("/api/predictions/history")
+def api_prediction_history(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    sort_by: str = Query(default="created_at"),
+    sort_order: str = Query(default="desc"),
+    search: str = Query(default="", max_length=100),
+    model_name: str | None = Query(default=None),
+    mode: str | None = Query(default=None),
+    predicted_class: int | None = Query(default=None, ge=0, le=1),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+) -> dict[str, Any]:
+    try:
+        return get_state().get_prediction_history(
+            limit=limit,
+            offset=offset,
+            sort_by=sort_by,
+            sort_order=sort_order,
+            search=search,
+            model_name=model_name,
+            mode=mode,
+            predicted_class=predicted_class,
+            date_from=date_from,
+            date_to=date_to,
+        )
+    except InvalidQueryParameterError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except DatabaseUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/predictions/history/{prediction_id}")
+def api_prediction_detail(prediction_id: str) -> dict[str, Any]:
+    try:
+        record = get_state().get_prediction_detail(prediction_id)
+    except InvalidPredictionIdError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except DatabaseUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"Prediction '{prediction_id}' was not found.")
+    return record
+
+
+@app.delete("/api/predictions/history/{prediction_id}")
+def api_prediction_delete(prediction_id: str) -> dict[str, Any]:
+    try:
+        deleted = get_state().delete_prediction_record(prediction_id)
+    except InvalidPredictionIdError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except DatabaseUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Prediction '{prediction_id}' was not found.")
+    return {"deleted": True, "prediction_id": prediction_id}
+
+
+@app.get("/api/feature-importance/{model_name}")
+def api_feature_importance(model_name: str) -> dict[str, Any]:
+    try:
+        return get_state().get_feature_importance(model_name)
+    except ModelNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/concepts")
+def api_concepts() -> dict[str, Any]:
+    return {"concepts": get_state().get_concepts()}

@@ -1,68 +1,95 @@
-# Student Success Predictor — Beginner-Friendly ML Learning App
+# Student Success Predictor — ML Analytics & Persistence Platform
 
-An interactive **Streamlit** application built in Python to help beginners explore `student_data.csv`, understand every step of a Machine Learning pipeline without data leakage, compare 4 classification models, and predict whether a student is likely to pass (`G3 >= 10`) or need early support (`G3 < 10`).
+An end-to-end **FastAPI + React (JSX) + Scikit-learn + MongoDB** application for predicting student academic success (`G3 >= 10`) or failure risk (`G3 < 10`) without data leakage, backed by the verified 395-student dataset (`student_data_original.csv`). The legacy Streamlit app (`app.py`) is also preserved.
 
 ---
 
-## Project Structure
+## Architecture & Project Structure
 
 ```text
 student_success_ml_app/
-├── app.py                   # Main Streamlit dashboard & 8 interactive pages
-├── requirements.txt         # Python dependencies
-├── README.md                # Setup, usage, and ML pipeline guide
-├── student_data.csv         # Copy of the dataset (original file untouched)
-├── .streamlit/
-│   └── config.toml          # Light theme configuration (white bg + blue accent)
-├── assets/
-│   └── style.css            # Clean cards, educational callouts, and typography
-├── src/
+├── backend/
 │   ├── __init__.py
-│   ├── data_loader.py       # CSV loading, validation, target creation, metadata
-│   ├── preprocessing.py     # Leakage removal, X/y split, ColumnTransformer, Train/Test split
-│   ├── train.py             # Logistic Regression, Decision Tree, Random Forest, KNN pipelines
-│   ├── evaluate.py          # Accuracy, Precision, Recall, F1, Failure Recall, ROC-AUC, CM
-│   ├── predict.py           # Dynamic input schema, validation, safe prediction
-│   ├── charts.py            # Matplotlib & Seaborn visualizations
-│   └── concepts.py          # 20 beginner-friendly ML concepts with dataset examples
-└── tests/
-    └── test_pipeline.py     # Automated pytest suite
+│   ├── database.py           # PyMongo Atlas/local manager, indexes, security guards, CRUD
+│   ├── main.py               # FastAPI REST API endpoints & CORS configuration
+│   ├── service.py            # Verified Scikit-learn ML pipeline & inference wrapper
+│   └── requirements.txt      # FastAPI + PyMongo + ML dependencies
+├── frontend/
+│   ├── .env                  # VITE_API_URL=http://127.0.0.1:8000 (no DB secrets)
+│   ├── package.json          # React 18 (JSX), Vite, Tailwind CSS v4, Router, Recharts, Lucide
+│   └── src/
+│       ├── components/       # Layout shell (with DB status pill), Loading/Error/Empty states
+│       ├── pages/            # Dashboard, Models, Prediction, History, Evaluation, Dataset, FI, Learn
+│       └── services/api.js   # Centralized REST API client
+├── models/                   # Persisted Phase 8 Mid-Term Logistic Regression joblib & metadata
+├── src/                      # Core Scikit-learn data_loader, preprocessing, train, evaluate, predict
+├── tests/                    # Pytest suites (ML pipeline, Phase 8, FastAPI, MongoDB integration)
+├── .env.example              # Backend MongoDB configuration template (copy to `.env`)
+├── .gitignore                # Ignores `.env`, `.env.*`, `.venv/`, caches
+├── app.py                    # Legacy Streamlit application (preserved)
+├── FRONTEND_MIGRATION_REPORT.md
+└── MONGODB_INTEGRATION_REPORT.md
 ```
 
 ---
 
-## Windows PowerShell Setup & Run Commands
+## MongoDB Atlas Configuration (Backend Only)
 
-Open PowerShell inside `student_success_ml_app` and run:
+1. Copy `.env.example` to `.env` inside `student_success_ml_app/`:
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+2. Edit `.env` locally (never committed — excluded by `.gitignore`) and set your MongoDB Atlas URI:
+   ```env
+   MONGODB_URI=mongodb+srv://<username>:<password>@<cluster-url>/?retryWrites=true&w=majority&appName=StudentSuccessPredictor
+   MONGODB_DATABASE=student_success_predictor
+   ```
+3. In MongoDB Atlas:
+   - Create a Cluster (M0 Free Tier works) and Database User (readWrite access).
+   - Add your IP address (or `0.0.0.0/0` only for temporary testing) under **Network Access**.
+4. **Offline resilience:** If `MONGODB_URI` is left blank or Atlas is unreachable, FastAPI starts normally and all ML predictions continue working without altering results (returned with `persisted: false`).
+
+---
+
+## Running Locally (Windows PowerShell)
+
+### 1. Start FastAPI Backend (Terminal 1)
+
+From `student_success_ml_app/`:
 
 ```powershell
-# Note: Python 3.12 is recommended on Windows (Python 3.15's scipy _flapack DLL may be blocked by Windows Application Control).
-# A ready-to-use Python 3.12.10 .venv is already created in this folder.
-.venv\Scripts\Activate.ps1
-python -m streamlit run app.py
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
-*(Using `python -m streamlit run app.py` instead of `streamlit.exe` avoids Windows Application Control blocks on pip-generated `.exe` shims.)*
+### 2. Start React + Vite Frontend (Terminal 2)
 
-If creating the virtual environment from scratch:
+From `student_success_ml_app\frontend`:
 
 ```powershell
-py -3.12 -m venv .venv
-.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python -m streamlit run app.py
+pnpm dev --host 127.0.0.1 --port 5173
 ```
 
-To run the automated tests:
+Open `http://127.0.0.1:5173/` (API docs: `http://127.0.0.1:8000/docs`).
+
+*(Using `.\.venv\Scripts\python.exe -m uvicorn ...` avoids Windows Application Control blocks on pip-generated `.exe` shims. Legacy Streamlit remains runnable via `.\.venv\Scripts\python.exe -m streamlit run app.py`.)*
+
+---
+
+## Running Automated Tests & Frontend Build
 
 ```powershell
-python -m pytest -v
+# Backend + ML + MongoDB integration tests (from student_success_ml_app/)
+$env:MPLBACKEND="Agg"; .\.venv\Scripts\python.exe -m pytest -v
+
+# Frontend production bundle (from student_success_ml_app/frontend/)
+pnpm build
 ```
 
 ---
 
-## Early Prediction & Anti-Data Leakage Design
+## Anti-Data Leakage & ML Integrity
 
-- **Target Creation:** `result = 1 if G3 >= 10 else 0`
-- **Leakage Columns Removed:** `G1`, `G2`, and `G3` are strictly excluded from input features `X` because early prediction happens before term grades exist.
-- **No Preprocessing Leakage:** `SimpleImputer`, `OneHotEncoder(handle_unknown="ignore")`, and `StandardScaler` (for Logistic Regression and KNN only) live inside a `Scikit-learn Pipeline` + `ColumnTransformer` and are fitted **only on `X_train`**.
+- **Target Creation:** `Success = 1 if G3 >= 10 else 0`
+- **Early Prediction:** Excludes `G1`, `G2`, and `G3` (`RandomForestClassifier(n_estimators=200, max_depth=8)`, threshold `P(Failure) >= 0.30`).
+- **Mid-Term Prediction:** Uses `G1` + 30 early features via saved `models/midterm_pipeline.joblib` (`LogReg_L2_C0.3_Bal`, threshold `P(Failure) >= 0.50`), with `G2` and `G3` excluded.
+- **CSV Authority:** `student_data_original.csv` (`395 x 33`) remains the authoritative ML training and evaluation source; MongoDB stores only persisted prediction records and verified dataset metadata fingerprints.

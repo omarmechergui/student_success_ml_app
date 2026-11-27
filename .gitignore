@@ -15,6 +15,15 @@ env/
 .coverage
 htmlcov/
 
+# Node / Vite / pnpm
+node_modules/
+dist/
+.vite/
+.pnpm-store/
+*.local
+npm-debug.log*
+pnpm-debug.log*
+
 # Environment variables and secrets
 .env
 .env.*
