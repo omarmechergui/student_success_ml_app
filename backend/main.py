@@ -8,10 +8,13 @@ Run from `student_success_ml_app`:
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import hmac
+import os
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from backend.database import (
@@ -63,11 +66,36 @@ app.add_middleware(
         "http://127.0.0.1:5173",
         "http://localhost:4173",
         "http://127.0.0.1:4173",
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
     ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def verify_internal_service_token(request: Request, call_next):
+    expected_secret = os.getenv("INTERNAL_SERVICE_SECRET", "").strip()
+    require_secret = (
+        bool(expected_secret)
+        or os.getenv("ML_PURE_INFERENCE", "").strip().lower() == "true"
+        or os.getenv("ENV", "").strip().lower() == "production"
+    )
+    if require_secret and request.url.path not in ("/health", "/api/health"):
+        if not expected_secret:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Internal service authentication is not configured."},
+            )
+        provided = (request.headers.get("x-internal-service-token") or "").strip()
+        if not hmac.compare_digest(provided, expected_secret):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Forbidden: invalid internal service token."},
+            )
+    return await call_next(request)
 
 
 class PredictRequest(BaseModel):
@@ -76,6 +104,7 @@ class PredictRequest(BaseModel):
     features: dict[str, Any] = Field(..., description="Student feature dictionary matching schema")
 
 
+@app.get("/health")
 @app.get("/api/health")
 def api_health() -> dict[str, Any]:
     try:

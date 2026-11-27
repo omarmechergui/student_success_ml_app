@@ -1,19 +1,35 @@
-const API_BASE_URL = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+const API_BASE_URL = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8080").replace(/\/$/, "");
 
-async function request(path, options = {}) {
+let tokenProvider = () => null;
+let refreshHandler = null;
+
+export function configureApiAuth({ getAccessToken, onUnauthorizedRefresh }) {
+  tokenProvider = typeof getAccessToken === "function" ? getAccessToken : () => null;
+  refreshHandler = typeof onUnauthorizedRefresh === "function" ? onUnauthorizedRefresh : null;
+}
+
+async function rawFetch(path, options = {}, overrideToken = undefined) {
   const url = `${API_BASE_URL}${path}`;
+  const token = overrideToken !== undefined ? overrideToken : tokenProvider();
+  const headers = {
+    "Content-Type": "application/json",
+    "X-Requested-With": "XMLHttpRequest",
+    ...(options.headers || {}),
+  };
+  if (token && !headers.Authorization) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
   let response;
   try {
     response = await fetch(url, {
-      headers: {
-        "Content-Type": "application/json",
-        ...(options.headers || {}),
-      },
+      credentials: "include",
       ...options,
+      headers,
     });
   } catch (networkErr) {
     throw new Error(
-      `Cannot connect to backend API at ${API_BASE_URL}. Make sure FastAPI is running. (${networkErr.message})`
+      `Cannot connect to API Gateway at ${API_BASE_URL}. Make sure services are running. (${networkErr.message})`
     );
   }
 
@@ -22,6 +38,19 @@ async function request(path, options = {}) {
     data = await response.json();
   } catch {
     data = null;
+  }
+
+  return { response, data };
+}
+
+async function request(path, options = {}, { skipAutoRefresh = false } = {}) {
+  let { response, data } = await rawFetch(path, options);
+
+  if (response.status === 401 && !skipAutoRefresh && refreshHandler) {
+    const newToken = await refreshHandler();
+    if (newToken) {
+      ({ response, data } = await rawFetch(path, options, newToken));
+    }
   }
 
   if (!response.ok) {
@@ -36,7 +65,7 @@ async function request(path, options = {}) {
 
 export const api = {
   baseUrl: API_BASE_URL,
-  getHealth: () => request("/api/health"),
+  getHealth: () => request("/api/health", {}, { skipAutoRefresh: true }),
   getDatabaseStatus: ({ reconnect = false } = {}) =>
     request(reconnect ? "/api/database/status?reconnect=true" : "/api/database/status"),
   getDashboard: () => request("/api/dashboard"),
@@ -75,6 +104,8 @@ export const api = {
     predictedClass = "",
     dateFrom = "",
     dateTo = "",
+    userId = "",
+    ownerType = "",
   } = {}) => {
     const params = new URLSearchParams({
       limit: String(limit),
@@ -90,6 +121,8 @@ export const api = {
     }
     if (dateFrom) params.set("date_from", dateFrom);
     if (dateTo) params.set("date_to", dateTo);
+    if (userId) params.set("user_id", userId);
+    if (ownerType) params.set("owner_type", ownerType);
     return request(`/api/predictions/history?${params.toString()}`);
   },
   getPredictionDetail: (predictionId) =>
@@ -101,4 +134,46 @@ export const api = {
   getFeatureImportance: (modelName) =>
     request(`/api/feature-importance/${encodeURIComponent(modelName)}`),
   getConcepts: () => request("/api/concepts"),
+
+  // Auth & Admin endpoints
+  register: (payload) =>
+    request(
+      "/api/auth/register",
+      { method: "POST", body: JSON.stringify(payload) },
+      { skipAutoRefresh: true }
+    ),
+  login: (payload) =>
+    request(
+      "/api/auth/login",
+      { method: "POST", body: JSON.stringify(payload) },
+      { skipAutoRefresh: true }
+    ),
+  refreshSession: () =>
+    request("/api/auth/refresh", { method: "POST", body: JSON.stringify({}) }, { skipAutoRefresh: true }),
+  logout: () =>
+    request("/api/auth/logout", { method: "POST", body: JSON.stringify({}) }, { skipAutoRefresh: true }),
+  getMe: () => request("/api/auth/me"),
+  changePassword: (payload) =>
+    request("/api/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getAdminSystemHealth: () => request("/api/admin/system-health"),
+  getAdminUsers: ({ limit = 20, offset = 0, search = "", role = "", status = "" } = {}) => {
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    if (search) params.set("search", search);
+    if (role) params.set("role", role);
+    if (status) params.set("status", status);
+    return request(`/api/admin/users?${params.toString()}`);
+  },
+  updateAdminUserRole: (userId, role) =>
+    request(`/api/admin/users/${encodeURIComponent(userId)}/role`, {
+      method: "PATCH",
+      body: JSON.stringify({ role }),
+    }),
+  updateAdminUserStatus: (userId, status) =>
+    request(`/api/admin/users/${encodeURIComponent(userId)}/status`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    }),
 };

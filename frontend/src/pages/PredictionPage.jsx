@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { AlertCircle, CheckCircle2, Database, HelpCircle, Sparkles } from "lucide-react";
 import { api } from "../services/api";
+import { useAuth } from "../context/AuthContext";
 import { ErrorState, LoadingState } from "../components/StateViews";
 
 const STUDENT_INFO_FIELDS = ["age", "sex", "school", "address"];
@@ -16,6 +17,7 @@ const STUDYTIME_LABELS = {
 };
 
 export default function PredictionPage() {
+  const { isAdmin, isAuthenticated } = useAuth();
   const [mode, setMode] = useState("early");
   const [modelName, setModelName] = useState("Random Forest");
   const [schemaData, setSchemaData] = useState(null);
@@ -84,7 +86,7 @@ export default function PredictionPage() {
       }
       const res = await api.predictStudent({
         mode,
-        model_name: mode === "early" ? modelName : null,
+        model_name: isAdmin && mode === "early" ? modelName : null,
         features: payloadFeatures,
       });
       setPrediction(res);
@@ -119,10 +121,12 @@ export default function PredictionPage() {
             inputMode="numeric"
             value={val}
             onChange={(e) => handleFieldChange("G1", e.target.value)}
-            placeholder="0 to 20"
+            placeholder="0 to 20 (e.g. 14)"
             className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none"
           />
-          <p className="mt-1 text-[11px] text-slate-500">{item.meaning}</p>
+          <p className="mt-1 text-[11px] text-slate-500">
+            Enter a score from 0 to 20 (for example, 14 is a solid pass, below 10 needs support).
+          </p>
         </div>
       );
     }
@@ -201,9 +205,13 @@ export default function PredictionPage() {
       <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <h2 className="text-lg font-bold text-slate-900">Student Outcome Predictor</h2>
+            <h2 className="text-lg font-bold text-slate-900">
+              {isAdmin ? "Student Outcome Predictor" : "Check Student Academic Outlook"}
+            </h2>
             <p className="text-sm text-slate-600">
-              All fields are dynamically derived from the backend schema ({schemaData.feature_count} features).
+              {isAdmin
+                ? `All fields are dynamically derived from the backend schema (${schemaData.feature_count} features).`
+                : "Fill in basic student, study, and attendance details below to get an estimate and helpful study tips."}
             </p>
           </div>
 
@@ -215,7 +223,7 @@ export default function PredictionPage() {
                 mode === "early" ? "bg-white text-blue-700 shadow-xs" : "text-slate-600 hover:text-slate-900"
               }`}
             >
-              Early Prediction (No Grades)
+              {isAdmin ? "Early Prediction (No Grades)" : "Start of Term (No Grades Yet)"}
             </button>
             <button
               type="button"
@@ -224,34 +232,42 @@ export default function PredictionPage() {
                 mode === "midterm" ? "bg-white text-blue-700 shadow-xs" : "text-slate-600 hover:text-slate-900"
               }`}
             >
-              Mid-Term (With G1)
+              {isAdmin ? "Mid-Term (With G1)" : "Mid-Term (With 1st Grade)"}
             </button>
           </div>
         </div>
 
-        {mode === "early" ? (
-          <div className="flex flex-col gap-3 rounded-lg border border-slate-200 bg-slate-50 p-4 sm:flex-row sm:items-center sm:justify-between">
-            <p className="text-xs text-slate-600">
-              <strong>Early Mode:</strong> Excludes G1, G2, G3. Production Random Forest uses a 30% Failure threshold.
-            </p>
-            <div className="flex items-center gap-2 shrink-0">
-              <label className="text-xs font-semibold text-slate-700">Model:</label>
-              <select
-                value={modelName}
-                onChange={(e) => setModelName(e.target.value)}
-                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800"
-              >
-                <option value="Random Forest">Random Forest (Production @ 0.30)</option>
-                <option value="Logistic Regression">Logistic Regression (80/20 @ 0.50)</option>
-                <option value="Decision Tree">Decision Tree (80/20 @ 0.50)</option>
-                <option value="K-Nearest Neighbors (KNN)">KNN (80/20 @ 0.50)</option>
-              </select>
+        {isAdmin ? (
+          mode === "early" ? (
+            <div className="flex flex-col gap-3 rounded-lg border border-slate-200 bg-slate-50 p-4 sm:flex-row sm:items-center sm:justify-between">
+              <p className="text-xs text-slate-600">
+                <strong>Early Mode:</strong> Excludes G1, G2, G3. Production Random Forest uses a 30% Failure threshold.
+              </p>
+              <div className="flex items-center gap-2 shrink-0">
+                <label className="text-xs font-semibold text-slate-700">Model:</label>
+                <select
+                  value={modelName}
+                  onChange={(e) => setModelName(e.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800"
+                >
+                  <option value="Random Forest">Random Forest (Production @ 0.30)</option>
+                  <option value="Logistic Regression">Logistic Regression (80/20 @ 0.50)</option>
+                  <option value="Decision Tree">Decision Tree (80/20 @ 0.50)</option>
+                  <option value="K-Nearest Neighbors (KNN)">KNN (80/20 @ 0.50)</option>
+                </select>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="rounded-lg border border-blue-200 bg-blue-50 p-4 text-xs text-blue-900">
+              <strong>Mid-Term Mode:</strong> Uses the student&apos;s First Period Grade (<strong>G1</strong>, 0–20)
+              plus 30 early features via the saved Logistic Regression artifact (50% threshold). G2 and G3 remain excluded.
+            </div>
+          )
         ) : (
-          <div className="rounded-lg border border-blue-200 bg-blue-50 p-4 text-xs text-blue-900">
-            <strong>Mid-Term Mode:</strong> Uses the student&apos;s First Period Grade (<strong>G1</strong>, 0–20)
-            plus 30 early features via the saved Logistic Regression artifact (50% threshold). G2 and G3 remain excluded.
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600">
+            {mode === "early"
+              ? "Tip: Start-of-term mode checks study habits, absences, and support without needing any exam grades."
+              : "Tip: Mid-term mode uses your First Period Grade (0–20) along with study habits for an updated check."}
           </div>
         )}
       </div>
@@ -335,9 +351,17 @@ export default function PredictionPage() {
               )}
               <div>
                 <h3 className="text-lg font-bold text-slate-900">Prediction: {prediction.predicted_label}</h3>
-                <p className="text-xs text-slate-600">
-                  Model: {prediction.model_used} | Failure threshold: {Math.round(prediction.threshold_used * 100)}%
-                </p>
+                {isAdmin ? (
+                  <p className="text-xs text-slate-600">
+                    Model: {prediction.model_used} | Failure threshold: {Math.round(prediction.threshold_used * 100)}%
+                  </p>
+                ) : (
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    {prediction.predicted_class === 1
+                      ? "What this means: Your current study habits and background look on track for passing."
+                      : "What this means: You may benefit from extra study time, tutoring, or attendance support."}
+                  </p>
+                )}
               </div>
             </div>
           </div>
@@ -394,8 +418,14 @@ export default function PredictionPage() {
               />
               <div>
                 <div className="font-semibold">
-                  {prediction.persisted ? "Saved to MongoDB Prediction History" : "Not Saved to MongoDB"}
-                  {prediction.prediction_id ? (
+                  {prediction.persisted
+                    ? isAdmin
+                      ? "Saved to MongoDB Prediction History"
+                      : "Saved to My Prediction History"
+                    : !isAuthenticated || prediction.persistence_status === "guest_not_persisted"
+                    ? "Guest Prediction Complete (Not Saved)"
+                    : "Not Saved to History"}
+                  {isAdmin && prediction.prediction_id ? (
                     <span className="ml-2 font-mono text-[11px] font-normal text-slate-500">
                       ({prediction.prediction_id})
                     </span>
@@ -404,12 +434,21 @@ export default function PredictionPage() {
                 <div className="text-slate-600 mt-0.5">{prediction.persistence_message}</div>
               </div>
             </div>
-            <Link
-              to="/history"
-              className="font-semibold text-blue-600 hover:underline shrink-0"
-            >
-              Open Prediction History →
-            </Link>
+            {prediction.persistence_status === "guest_not_persisted" ? (
+              <Link
+                to="/login"
+                className="font-semibold text-blue-600 hover:underline shrink-0"
+              >
+                Sign In to Save History →
+              </Link>
+            ) : (
+              <Link
+                to="/history"
+                className="font-semibold text-blue-600 hover:underline shrink-0"
+              >
+                Open Prediction History →
+              </Link>
+            )}
           </div>
 
           <p className="text-xs text-slate-600 border-t border-slate-200 pt-3">

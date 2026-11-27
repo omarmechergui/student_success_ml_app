@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../services/api";
+import { useAuth } from "../context/AuthContext";
 import { EmptyState, ErrorState, KpiCard, LoadingState } from "../components/StateViews";
 
 const MODEL_FILTER_OPTIONS = [
@@ -23,6 +24,7 @@ const MODEL_FILTER_OPTIONS = [
 ];
 
 export default function PredictionHistoryPage() {
+  const { isAdmin, user } = useAuth();
   const [dbStatus, setDbStatus] = useState(null);
   const [stats, setStats] = useState(null);
   const [history, setHistory] = useState(null);
@@ -54,15 +56,18 @@ export default function PredictionHistoryPage() {
     setError("");
     setDbOffline(false);
     try {
-      const statusRes = await api.getDatabaseStatus({ reconnect });
-      setDbStatus(statusRes);
-      window.dispatchEvent(new Event("db-status-changed"));
-
-      if (!statusRes.connected) {
-        setStats(await api.getPredictionStats());
-        setDbOffline(true);
-        setHistory({ total: 0, limit, offset: 0, items: [] });
-        return;
+      if (isAdmin) {
+        const statusRes = await api.getDatabaseStatus({ reconnect });
+        setDbStatus(statusRes);
+        window.dispatchEvent(new Event("db-status-changed"));
+        if (!statusRes.connected) {
+          setStats(await api.getPredictionStats());
+          setDbOffline(true);
+          setHistory({ total: 0, limit, offset: 0, items: [] });
+          return;
+        }
+      } else {
+        setDbStatus(null);
       }
 
       const [sortBy, sortOrder] = sortOption.split(":");
@@ -74,7 +79,7 @@ export default function PredictionHistoryPage() {
           sortBy,
           sortOrder,
           search,
-          modelName: modelFilter,
+          modelName: isAdmin ? modelFilter : "",
           mode: modeFilter,
           predictedClass: outcomeFilter,
           dateFrom,
@@ -93,7 +98,7 @@ export default function PredictionHistoryPage() {
     } finally {
       setLoading(false);
     }
-  }, [offset, sortOption, search, modelFilter, modeFilter, outcomeFilter, dateFrom, dateTo]);
+  }, [isAdmin, user?.user_id, offset, sortOption, search, modelFilter, modeFilter, outcomeFilter, dateFrom, dateTo]);
 
   useEffect(() => {
     loadData();
@@ -146,18 +151,20 @@ export default function PredictionHistoryPage() {
     new Set([...MODEL_FILTER_OPTIONS, ...(stats?.by_model || []).map((m) => m.model_name)])
   );
 
-  if (loading && !dbStatus) {
-    return <LoadingState message="Checking MongoDB status and loading prediction history..." />;
+  if (loading && !history && !dbOffline && !error) {
+    return <LoadingState message="Loading prediction history..." />;
   }
 
   return (
     <div className="space-y-6">
-      {/* Header & MongoDB Status Banner */}
+      {/* Header */}
       <div className="rounded-xl border border-slate-200 bg-white p-5 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <div className="flex items-center gap-2 flex-wrap">
-            <h2 className="text-lg font-bold text-slate-900">Prediction History</h2>
-            {dbStatus && (
+            <h2 className="text-lg font-bold text-slate-900">
+              {isAdmin ? "Global Prediction History" : "My Prediction History"}
+            </h2>
+            {isAdmin && dbStatus && (
               <span
                 className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
                   dbStatus.connected
@@ -175,8 +182,9 @@ export default function PredictionHistoryPage() {
             )}
           </div>
           <p className="mt-1 text-xs text-slate-600">
-            Browse, filter, inspect, and manage student risk predictions persisted to MongoDB{" "}
-            <code className="font-mono">prediction_history</code>.
+            {isAdmin
+              ? "Inspect, filter, and manage saved predictions across all users in MongoDB."
+              : "Review your past student checks, see what factors stood out, or delete records anytime."}
           </p>
         </div>
 
@@ -202,13 +210,18 @@ export default function PredictionHistoryPage() {
       {/* Connected Summary KPIs */}
       {stats?.available && (
         <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-          <KpiCard label="Total Saved" value={stats.summary.total_predictions} subtext="MongoDB prediction_history" accent="blue" />
-          <KpiCard label="Likely to Pass" value={stats.summary.success_predictions} subtext="Predicted Class 1" accent="green" />
-          <KpiCard label="At Risk / Failing" value={stats.summary.failure_predictions} subtext="Predicted Class 0" accent="amber" />
+          <KpiCard
+            label={isAdmin ? "Total Saved" : "My Saved Checks"}
+            value={stats.summary.total_predictions}
+            subtext={isAdmin ? "MongoDB prediction_history" : "Saved to your account"}
+            accent="blue"
+          />
+          <KpiCard label="Likely to Pass" value={stats.summary.success_predictions} subtext="On track to pass" accent="green" />
+          <KpiCard label="Needs Extra Support" value={stats.summary.failure_predictions} subtext="Flagged for early help" accent="amber" />
           <KpiCard
             label="Early / Mid-Term"
             value={`${stats.summary.early_predictions} / ${stats.summary.midterm_predictions}`}
-            subtext="Mode distribution"
+            subtext="Check types"
             accent="slate"
           />
         </div>
@@ -266,7 +279,7 @@ export default function PredictionHistoryPage() {
         <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
           {/* Filters Toolbar */}
           <div className="border-b border-slate-200 p-4 space-y-3 bg-slate-50/50">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className={`grid grid-cols-1 gap-3 sm:grid-cols-2 ${isAdmin ? "lg:grid-cols-4" : "lg:grid-cols-3"}`}>
               <div className="relative">
                 <Search className="h-4 w-4 text-slate-400 absolute left-3 top-2.5" />
                 <input
@@ -276,7 +289,7 @@ export default function PredictionHistoryPage() {
                     setSearch(e.target.value);
                     setOffset(0);
                   }}
-                  placeholder="Search prediction ID, model, reason..."
+                  placeholder={isAdmin ? "Search prediction ID, model, reason..." : "Search by factor or outcome..."}
                   className="w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
                 />
               </div>
@@ -290,27 +303,29 @@ export default function PredictionHistoryPage() {
                 aria-label="Prediction type filter"
                 className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800"
               >
-                <option value="">All Prediction Types</option>
-                <option value="early">Early Prediction</option>
-                <option value="midterm">Mid-Term Prediction</option>
+                <option value="">All Check Types</option>
+                <option value="early">{isAdmin ? "Early Prediction" : "Start of Term (No Grades)"}</option>
+                <option value="midterm">{isAdmin ? "Mid-Term Prediction" : "Mid-Term (With Grade)"}</option>
               </select>
 
-              <select
-                value={modelFilter}
-                onChange={(e) => {
-                  setModelFilter(e.target.value);
-                  setOffset(0);
-                }}
-                aria-label="Model filter"
-                className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800"
-              >
-                <option value="">All Models</option>
-                {modelOptions.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
+              {isAdmin && (
+                <select
+                  value={modelFilter}
+                  onChange={(e) => {
+                    setModelFilter(e.target.value);
+                    setOffset(0);
+                  }}
+                  aria-label="Model filter"
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800"
+                >
+                  <option value="">All Models</option>
+                  {modelOptions.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              )}
 
               <select
                 value={outcomeFilter}
@@ -321,9 +336,9 @@ export default function PredictionHistoryPage() {
                 aria-label="Outcome filter"
                 className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800"
               >
-                <option value="">All Outcomes</option>
-                <option value="1">Likely to Pass (1)</option>
-                <option value="0">At Risk of Failing (0)</option>
+                <option value="">All Results</option>
+                <option value="1">Likely to Pass</option>
+                <option value="0">At Risk / Needs Support</option>
               </select>
             </div>
 
@@ -396,22 +411,28 @@ export default function PredictionHistoryPage() {
                 <table className="min-w-full divide-y divide-slate-200 text-xs">
                   <thead className="bg-slate-50 text-left font-semibold uppercase text-slate-500">
                     <tr>
-                      <th className="px-3 py-3">Timestamp / ID</th>
-                      <th className="px-3 py-3">Type</th>
-                      <th className="px-3 py-3">Model</th>
-                      <th className="px-3 py-3">Outcome</th>
-                      <th className="px-3 py-3">Pass / Fail</th>
+                      <th className="px-3 py-3">{isAdmin ? "Timestamp / ID" : "Date"}</th>
+                      <th className="px-3 py-3">{isAdmin ? "Type" : "Check Type"}</th>
+                      {isAdmin && <th className="px-3 py-3">Model</th>}
+                      <th className="px-3 py-3">{isAdmin ? "Outcome" : "Result"}</th>
+                      <th className="px-3 py-3">{isAdmin ? "Pass / Fail" : "Pass Chance"}</th>
                       <th className="px-3 py-3 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {history.items.map((item) => (
                       <tr key={item.prediction_id} className="hover:bg-slate-50/80">
-                        <td className="px-3 py-2.5 font-mono text-slate-600 whitespace-nowrap">
-                          <div>{item.created_at}</div>
-                          <div className="text-[11px] text-slate-400" title={item.prediction_id}>
-                            {item.prediction_id.slice(0, 15)}…
-                          </div>
+                        <td className="px-3 py-2.5 text-slate-600 whitespace-nowrap">
+                          {isAdmin ? (
+                            <div className="font-mono">
+                              <div>{item.created_at}</div>
+                              <div className="text-[11px] text-slate-400" title={item.prediction_id}>
+                                {item.prediction_id.slice(0, 15)}…
+                              </div>
+                            </div>
+                          ) : (
+                            <span>{String(item.created_at).slice(0, 10)}</span>
+                          )}
                         </td>
                         <td className="px-3 py-2.5 whitespace-nowrap">
                           <span
@@ -424,12 +445,14 @@ export default function PredictionHistoryPage() {
                             {item.mode === "midterm" ? "Mid-Term" : "Early"}
                           </span>
                         </td>
-                        <td
-                          className="px-3 py-2.5 text-slate-700 max-w-[175px] truncate"
-                          title={item.model_name}
-                        >
-                          {item.model_name}
-                        </td>
+                        {isAdmin && (
+                          <td
+                            className="px-3 py-2.5 text-slate-700 max-w-[175px] truncate"
+                            title={item.model_name}
+                          >
+                            {item.model_name}
+                          </td>
+                        )}
                         <td className="px-3 py-2.5 whitespace-nowrap">
                           <span
                             className={`inline-block rounded-full px-2 py-0.5 text-[11px] font-semibold ${
@@ -442,12 +465,18 @@ export default function PredictionHistoryPage() {
                           </span>
                         </td>
                         <td className="px-3 py-2.5 font-mono text-slate-700 whitespace-nowrap">
-                          <div>
-                            {Math.round(item.prob_success * 100)}% / {Math.round(item.prob_failure * 100)}%
-                          </div>
-                          <div className="text-[11px] text-slate-400">
-                            th {Math.round(item.threshold_used * 100)}%
-                          </div>
+                          {isAdmin ? (
+                            <>
+                              <div>
+                                {Math.round(item.prob_success * 100)}% / {Math.round(item.prob_failure * 100)}%
+                              </div>
+                              <div className="text-[11px] text-slate-400">
+                                th {Math.round(item.threshold_used * 100)}%
+                              </div>
+                            </>
+                          ) : (
+                            <span>{Math.round(item.prob_success * 100)}%</span>
+                          )}
                         </td>
                         <td className="px-3 py-2.5 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
@@ -533,8 +562,8 @@ export default function PredictionHistoryPage() {
           <div className="w-full max-w-2xl max-h-[85vh] overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl">
             <div className="sticky top-0 flex items-center justify-between border-b border-slate-200 bg-white px-5 py-4">
               <div>
-                <h3 className="text-sm font-bold text-slate-900">Prediction Detail</h3>
-                <p className="text-xs font-mono text-slate-500">{selectedRecord.prediction_id}</p>
+                <h3 className="text-sm font-bold text-slate-900">Prediction Details</h3>
+                {isAdmin && <p className="text-xs font-mono text-slate-500">{selectedRecord.prediction_id}</p>}
               </div>
               <button
                 type="button"
@@ -555,33 +584,42 @@ export default function PredictionHistoryPage() {
                 <>
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
                     <div>
-                      <span className="text-slate-500 block">Outcome</span>
+                      <span className="text-slate-500 block">Result</span>
                       <span className="font-bold text-slate-900">{selectedRecord.predicted_label}</span>
                     </div>
                     <div>
-                      <span className="text-slate-500 block">P(Success) / P(Failure)</span>
+                      <span className="text-slate-500 block">
+                        {isAdmin ? "P(Success) / P(Failure)" : "Pass Chance"}
+                      </span>
                       <span className="font-mono font-semibold text-slate-900">
-                        {(selectedRecord.prob_success * 100).toFixed(1)}% /{" "}
-                        {(selectedRecord.prob_failure * 100).toFixed(1)}%
+                        {isAdmin
+                          ? `${(selectedRecord.prob_success * 100).toFixed(1)}% / ${(selectedRecord.prob_failure * 100).toFixed(1)}%`
+                          : `${Math.round(selectedRecord.prob_success * 100)}%`}
                       </span>
                     </div>
+                    {isAdmin && (
+                      <div>
+                        <span className="text-slate-500 block">Threshold</span>
+                        <span className="font-mono font-semibold text-slate-900">
+                          {Math.round(selectedRecord.threshold_used * 100)}%
+                        </span>
+                      </div>
+                    )}
                     <div>
-                      <span className="text-slate-500 block">Threshold</span>
-                      <span className="font-mono font-semibold text-slate-900">
-                        {Math.round(selectedRecord.threshold_used * 100)}%
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 block">Type</span>
+                      <span className="text-slate-500 block">Check Type</span>
                       <span className="font-semibold text-slate-800">{selectedRecord.prediction_type}</span>
                     </div>
+                    {isAdmin && (
+                      <div>
+                        <span className="text-slate-500 block">Model Version</span>
+                        <span className="font-mono text-slate-800">{selectedRecord.model_version}</span>
+                      </div>
+                    )}
                     <div>
-                      <span className="text-slate-500 block">Model Version</span>
-                      <span className="font-mono text-slate-800">{selectedRecord.model_version}</span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 block">Created At</span>
-                      <span className="font-mono text-slate-800">{selectedRecord.created_at}</span>
+                      <span className="text-slate-500 block">Saved On</span>
+                      <span className="font-mono text-slate-800">
+                        {isAdmin ? selectedRecord.created_at : String(selectedRecord.created_at || "").slice(0, 10)}
+                      </span>
                     </div>
                   </div>
 

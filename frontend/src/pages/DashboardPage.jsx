@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { AlertTriangle, ArrowRight, CheckCircle2, Database, History, Sparkles, Users } from "lucide-react";
+import { AlertTriangle, ArrowRight, CheckCircle2, Database, History, LogIn, Sparkles, Users } from "lucide-react";
 import {
   Bar,
   BarChart,
@@ -15,9 +15,11 @@ import {
   YAxis,
 } from "recharts";
 import { api } from "../services/api";
+import { useAuth } from "../context/AuthContext";
 import { ErrorState, KpiCard, LoadingState } from "../components/StateViews";
 
 export default function DashboardPage() {
+  const { isAuthenticated, isAdmin, role, user } = useAuth();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -33,7 +35,7 @@ export default function DashboardPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [role]);
 
   useEffect(() => {
     load();
@@ -46,11 +48,189 @@ export default function DashboardPage() {
   const {
     kpis,
     class_distribution,
-    model_comparison_overview,
+    model_comparison_overview = [],
     production_summary,
     insights,
     prediction_history,
   } = data;
+
+  // Simplified, beginner-friendly view for Normal Students and Guests (no ML jargon or admin charts)
+  if (!isAdmin) {
+    const summary = prediction_history?.summary || {
+      total_predictions: 0,
+      success_predictions: 0,
+      failure_predictions: 0,
+    };
+    const recentList = prediction_history?.recent || [];
+
+    return (
+      <div className="space-y-6">
+        <div className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="text-xl font-bold text-slate-900">
+              {isAuthenticated
+                ? `Welcome back, ${user?.display_name || "Student"}!`
+                : "Welcome to Student Success Predictor"}
+            </h2>
+            <p className="mt-1.5 text-sm text-slate-600 max-w-2xl leading-relaxed">
+              Check how your study habits, attendance, and school support affect your chances of passing—and spot
+              areas where extra support can help early.
+            </p>
+          </div>
+          <Link
+            to="/predict"
+            className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 shrink-0"
+          >
+            <Sparkles className="h-4 w-4" />
+            Make a Prediction
+            <ArrowRight className="h-4 w-4" />
+          </Link>
+        </div>
+
+        {isAuthenticated ? (
+          <>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <KpiCard
+                label="My Saved Predictions"
+                value={summary.total_predictions}
+                subtext="Checks saved to your account"
+                icon={History}
+                accent="blue"
+              />
+              <KpiCard
+                label="Likely to Pass"
+                value={summary.success_predictions}
+                subtext="Positive academic outlook"
+                icon={CheckCircle2}
+                accent="green"
+              />
+              <KpiCard
+                label="Needs Extra Support"
+                value={summary.failure_predictions}
+                subtext="Checks flagged for early help"
+                icon={AlertTriangle}
+                accent="amber"
+              />
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4 overflow-hidden">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Recent Prediction History</h3>
+                  <p className="text-xs text-slate-500">Your latest saved checks</p>
+                </div>
+                <Link
+                  to="/history"
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 hover:underline"
+                >
+                  <span>View All History</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Link>
+              </div>
+
+              {!prediction_history?.available ? (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
+                  Prediction history storage is temporarily unavailable, but you can still run new predictions anytime.
+                </div>
+              ) : recentList.length === 0 ? (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-6 text-center space-y-2">
+                  <p className="text-sm font-semibold text-slate-800">No Predictions Saved Yet</p>
+                  <p className="text-xs text-slate-600">
+                    Run your first check to see your pass estimate and helpful factors saved here.
+                  </p>
+                  <Link
+                    to="/predict"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Start First Check
+                  </Link>
+                </div>
+              ) : (
+                <div className="w-full overflow-x-auto rounded-lg border border-slate-200">
+                  <table className="min-w-full divide-y divide-slate-200 text-xs whitespace-nowrap">
+                    <thead className="bg-slate-50 text-left font-semibold uppercase text-slate-500">
+                      <tr>
+                        <th className="px-4 py-2.5">Date</th>
+                        <th className="px-4 py-2.5">Check Type</th>
+                        <th className="px-4 py-2.5">Result</th>
+                        <th className="px-4 py-2.5">Pass Chance</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {recentList.map((item) => (
+                        <tr key={item.prediction_id}>
+                          <td className="px-4 py-2.5 text-slate-600">{String(item.created_at).slice(0, 10)}</td>
+                          <td className="px-4 py-2.5 text-slate-800">
+                            {item.mode === "midterm" ? "Mid-Term Check (With Grade)" : "Early Check (No Grades)"}
+                          </td>
+                          <td className="px-4 py-2.5">
+                            <span
+                              className={`inline-block rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                                item.predicted_class === 1
+                                  ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                                  : "bg-amber-50 text-amber-800 border border-amber-200"
+                              }`}
+                            >
+                              {item.predicted_label}
+                            </span>
+                          </td>
+                          <td className="px-4 py-2.5 font-semibold text-slate-800">
+                            {Math.round(item.prob_success * 100)}%
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </>
+        ) : (
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+            <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+              <h3 className="text-sm font-bold text-slate-900">How It Works</h3>
+              <ul className="space-y-2 text-xs text-slate-600 list-disc pl-5 leading-relaxed">
+                <li>
+                  <strong>Start of Term or Mid-Term:</strong> Estimate academic standing before grades arrive, or include your first-period grade for higher clarity.
+                </li>
+                <li>
+                  <strong>Clear Guidance:</strong> See key study habits and attendance factors behind every result in plain language.
+                </li>
+                <li>
+                  <strong>Student Cohort Context:</strong> Backed by real patterns from {kpis.total_students} students ({kpis.success_rate}% pass rate).
+                </li>
+              </ul>
+            </div>
+
+            <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-5 space-y-3 flex flex-col justify-between">
+              <div className="space-y-1.5">
+                <h3 className="text-sm font-bold text-slate-900">Save Your Progress</h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  You can run predictions right away as a Guest. Create a free student account to save checks to your personal prediction history.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pt-2">
+                <Link
+                  to="/login"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                >
+                  <LogIn className="h-3.5 w-3.5" />
+                  Sign In
+                </Link>
+                <Link
+                  to="/register"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Create Free Account
+                </Link>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   const modelChartData = model_comparison_overview.map((m) => ({
     model: m.model.replace("K-Nearest Neighbors (KNN)", "KNN"),
@@ -294,11 +474,17 @@ export default function DashboardPage() {
                 className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
                   prediction_history?.available
                     ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                    : prediction_history?.status === "guest"
+                    ? "border-blue-200 bg-blue-50 text-blue-700"
                     : "border-amber-200 bg-amber-50 text-amber-800"
                 }`}
               >
                 {prediction_history?.available
-                  ? "Connected"
+                  ? isAdmin
+                    ? "Global Admin View"
+                    : "Your Saved History"
+                  : prediction_history?.status === "guest"
+                  ? "Guest Mode"
                   : prediction_history?.status === "unconfigured"
                   ? "Not Configured"
                   : "Offline"}
@@ -309,16 +495,50 @@ export default function DashboardPage() {
               <code className="font-mono">prediction_history</code>, completely distinct from the 395-student training/test dataset above.
             </p>
           </div>
-          <Link
-            to="/history"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 shrink-0"
-          >
-            <span>Manage History</span>
-            <ArrowRight className="h-3.5 w-3.5" />
-          </Link>
+          {isAuthenticated ? (
+            <Link
+              to="/history"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 shrink-0"
+            >
+              <span>Manage History</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Link>
+          ) : (
+            <Link
+              to="/login"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 shrink-0"
+            >
+              <LogIn className="h-3.5 w-3.5" />
+              <span>Sign In to View History</span>
+            </Link>
+          )}
         </div>
 
-        {!prediction_history?.available ? (
+        {prediction_history?.status === "guest" ? (
+          <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-4 text-xs text-slate-700 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <div className="font-semibold text-slate-900">Guest Access Active — Public Predictions Enabled</div>
+              <p>
+                As a Guest, you can inspect all cohort insights, model metrics, and run predictions without signing in.
+                Guest predictions are not persisted; sign in to save and manage your personal prediction history.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <Link
+                to="/login"
+                className="rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+              >
+                Sign In
+              </Link>
+              <Link
+                to="/register"
+                className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Register
+              </Link>
+            </div>
+          </div>
+        ) : !prediction_history?.available ? (
           <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-4 text-xs text-amber-900 space-y-1.5">
             <div className="font-semibold flex items-center gap-1.5">
               <Database className="h-4 w-4 text-amber-700" />

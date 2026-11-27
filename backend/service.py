@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -94,8 +95,14 @@ class MLBackendState:
         self,
         data_path: Path = DATA_PATH,
         db_manager: MongoDatabaseManager | None = None,
+        pure_inference_only: bool | None = None,
     ) -> None:
         self.data_path = data_path
+        self.pure_inference_only: bool = (
+            pure_inference_only
+            if pure_inference_only is not None
+            else os.getenv("ML_PURE_INFERENCE", "false").strip().lower() == "true"
+        )
         self.raw_df: pd.DataFrame = load_student_dataset(data_path)
         self.df_with_target: pd.DataFrame = create_target_column(self.raw_df, threshold=PASS_THRESHOLD)
         self.summary: dict[str, Any] = get_dataset_summary(self.df_with_target)
@@ -294,7 +301,7 @@ class MLBackendState:
                 "previous_failures": failure_insights,
                 "absences": absences_insights,
             },
-            "prediction_history": self.db.get_prediction_stats(),
+            "prediction_history": None if self.pure_inference_only else self.db.get_prediction_stats(),
         }
 
     def get_dataset_overview(self) -> dict[str, Any]:
@@ -592,19 +599,28 @@ class MLBackendState:
         predicted_label = "Likely to Pass" if output.predicted_class == 1 else "At Risk of Failing"
 
         sanitized_inputs = aligned_df.iloc[0].to_dict()
-        persistence = self.db.save_prediction(
-            mode=mode,
-            model_name=used_model_name,
-            model_version=model_version,
-            artifact_id=artifact_id,
-            features=sanitized_inputs,
-            predicted_class=output.predicted_class,
-            predicted_label=predicted_label,
-            prob_success=output.prob_success,
-            prob_failure=output.prob_failure,
-            threshold_used=output.threshold_used,
-            reasons=reasons,
-        )
+        if self.pure_inference_only:
+            persistence = {
+                "prediction_id": None,
+                "created_at": None,
+                "persisted": False,
+                "persistence_status": "delegated_to_gateway",
+                "persistence_message": "ML Service executed pure inference without direct prediction_history write.",
+            }
+        else:
+            persistence = self.db.save_prediction(
+                mode=mode,
+                model_name=used_model_name,
+                model_version=model_version,
+                artifact_id=artifact_id,
+                features=sanitized_inputs,
+                predicted_class=output.predicted_class,
+                predicted_label=predicted_label,
+                prob_success=output.prob_success,
+                prob_failure=output.prob_failure,
+                threshold_used=output.threshold_used,
+                reasons=reasons,
+            )
 
         return {
             "mode": mode,
