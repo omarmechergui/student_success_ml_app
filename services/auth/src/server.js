@@ -21,7 +21,19 @@ if (config.nodeEnv === "production" && !dbConnected) {
 }
 
 const app = createAuthApp(config, dbManager);
-const server = app.listen(config.port, config.host, () => {
+const server = app.listen(config.port, config.host, (err) => {
+  if (err) {
+    console.error(
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        level: "error",
+        service: "auth-service",
+        message: `Auth Service failed to listen on http://${config.host}:${config.port}: ${err.message}`,
+        code: err.code || null,
+      })
+    );
+    process.exit(1);
+  }
   console.log(
     JSON.stringify({
       timestamp: new Date().toISOString(),
