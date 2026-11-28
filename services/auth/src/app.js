@@ -15,6 +15,9 @@ import {
 export const REFRESH_COOKIE_NAME = "ss_refresh_token";
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const SAFE_USER_ID_REGEX = /^usr_[0-9a-f]{32}$/;
+// Precomputed Argon2id PHC digest (m=65536,t=3,p=1) used to equalize timing when email does not exist
+const DUMMY_PASSWORD_HASH =
+  "$argon2id$v=19$m=65536,t=3,p=1$c29tZXNhbHR2YWx1ZTEyMw$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 function setRefreshCookie(res, rawToken, config) {
   res.cookie(REFRESH_COOKIE_NAME, rawToken, {
@@ -344,31 +347,36 @@ export function createAuthApp(config, dbManager) {
 
       const user = await dbManager.users().findOne({ email });
       if (!user) {
+        // Equalize response timing with Argon2id verification even when account does not exist
+        await verifyPassword(password, DUMMY_PASSWORD_HASH).catch(() => false);
+        return res.status(401).json({ detail: "Invalid email or password." });
+      }
+
+      const now = new Date();
+      const priorAttempts =
+        user.locked_until && new Date(user.locked_until) <= now
+          ? 0
+          : Number(user.failed_login_attempts || 0);
+
+      // Always verify password before revealing disabled or locked account status
+      const valid = await verifyPassword(password, user.password_hash);
+      if (!valid) {
+        if (user.status !== "disabled" && !(user.locked_until && new Date(user.locked_until) > now)) {
+          const attempts = priorAttempts + 1;
+          const lockedUntil = attempts >= 5 ? new Date(now.getTime() + 15 * 60 * 1000) : null;
+          await dbManager.users().updateOne(
+            { user_id: user.user_id },
+            { $set: { failed_login_attempts: attempts, locked_until: lockedUntil, updated_at: now } }
+          );
+        }
         return res.status(401).json({ detail: "Invalid email or password." });
       }
 
       if (user.status === "disabled") {
         return res.status(403).json({ detail: "This account has been disabled by an administrator." });
       }
-      const now = new Date();
       if (user.locked_until && new Date(user.locked_until) > now) {
         return res.status(423).json({ detail: "Account temporarily locked due to repeated failed attempts." });
-      }
-
-      const priorAttempts =
-        user.locked_until && new Date(user.locked_until) <= now
-          ? 0
-          : Number(user.failed_login_attempts || 0);
-
-      const valid = await verifyPassword(password, user.password_hash);
-      if (!valid) {
-        const attempts = priorAttempts + 1;
-        const lockedUntil = attempts >= 5 ? new Date(now.getTime() + 15 * 60 * 1000) : null;
-        await dbManager.users().updateOne(
-          { user_id: user.user_id },
-          { $set: { failed_login_attempts: attempts, locked_until: lockedUntil, updated_at: now } }
-        );
-        return res.status(401).json({ detail: "Invalid email or password." });
       }
 
       await dbManager.users().updateOne(

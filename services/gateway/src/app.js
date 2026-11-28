@@ -67,6 +67,10 @@ function buildInternalHeaders(req, config, extra = {}, { forwardAuthHeader = tru
   if (req.actor?.userId) {
     headers["x-actor-id"] = req.actor.userId;
   }
+  if (req.ip) {
+    // Propagate only the trusted proxy-resolved client IP (never raw client-supplied X-Forwarded-For)
+    headers["x-forwarded-for"] = req.ip;
+  }
   if (config.internalServiceSecret) {
     headers["x-internal-service-token"] = config.internalServiceSecret;
   }
@@ -171,7 +175,20 @@ export function createGatewayApp(config) {
     res.setHeader("Pragma", "no-cache");
     next();
   };
-  app.use(["/api/auth", "/auth", "/api/admin", "/admin", "/api/predictions", "/api/database"], setNoStoreHeaders);
+  app.use(
+    [
+      "/api/auth",
+      "/auth",
+      "/api/admin",
+      "/admin",
+      "/api/predictions",
+      "/api/database",
+      "/api/dashboard",
+      "/api/dataset",
+      "/api/models",
+    ],
+    setNoStoreHeaders
+  );
 
   app.use(resolveActorMiddleware(config));
 

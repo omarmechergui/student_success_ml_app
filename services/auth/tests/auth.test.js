@@ -861,3 +861,73 @@ test("Auth DB outage and automatic readiness recovery transitions", async () => 
     await dbManager.close();
   }
 });
+
+test("Login enumeration protection: uniform 401 for unknown/disabled/locked wrong-password and dummy Argon2id timing", async () => {
+  const ctx = await startTestAuthServer();
+  const internalHeaders = {
+    "content-type": "application/json",
+    "x-internal-service-token": "test-internal-secret",
+  };
+  try {
+    // Register active, disabled, and locked synthetic accounts
+    for (const email of ["active-enum@school.edu", "disabled-enum@school.edu", "locked-enum@school.edu"]) {
+      const r = await fetch(`${ctx.baseUrl}/auth/register`, {
+        method: "POST",
+        headers: internalHeaders,
+        body: JSON.stringify({ email, display_name: "Enum Test", password: "ValidPassword123!" }),
+      });
+      assert.equal(r.status, 201);
+    }
+
+    await ctx.dbManager.users().updateOne(
+      { email: "disabled-enum@school.edu" },
+      { $set: { status: "disabled" } }
+    );
+    await ctx.dbManager.users().updateOne(
+      { email: "locked-enum@school.edu" },
+      { $set: { failed_login_attempts: 5, locked_until: new Date(Date.now() + 600_000) } }
+    );
+
+    const probeWrong = async (email) => {
+      const t0 = performance.now();
+      const res = await fetch(`${ctx.baseUrl}/auth/login`, {
+        method: "POST",
+        headers: internalHeaders,
+        body: JSON.stringify({ email, password: "WrongPassword123!" }),
+      });
+      const elapsedMs = performance.now() - t0;
+      const body = await res.json();
+      return { status: res.status, detail: body.detail, elapsedMs };
+    };
+
+    const rUnknown = await probeWrong("unknown-enum@school.edu");
+    const rActiveWrong = await probeWrong("active-enum@school.edu");
+    const rDisabledWrong = await probeWrong("disabled-enum@school.edu");
+    const rLockedWrong = await probeWrong("locked-enum@school.edu");
+
+    assert.equal(rUnknown.status, 401);
+    assert.equal(rActiveWrong.status, 401);
+    assert.equal(rDisabledWrong.status, 401);
+    assert.equal(rLockedWrong.status, 401);
+    assert.equal(rUnknown.detail, "Invalid email or password.");
+    assert.equal(rActiveWrong.detail, rUnknown.detail);
+    assert.equal(rDisabledWrong.detail, rUnknown.detail);
+    assert.equal(rLockedWrong.detail, rUnknown.detail);
+
+    // Dummy Argon2id verification must run for unknown emails (not a ~1ms fast-exit)
+    assert.ok(
+      rUnknown.elapsedMs >= 25,
+      `Expected dummy Argon2id verification >= 25ms for unknown email, got ${rUnknown.elapsedMs.toFixed(2)}ms`
+    );
+
+    // Account lockout still blocks valid password with 423
+    const rLockedValid = await fetch(`${ctx.baseUrl}/auth/login`, {
+      method: "POST",
+      headers: internalHeaders,
+      body: JSON.stringify({ email: "locked-enum@school.edu", password: "ValidPassword123!" }),
+    });
+    assert.equal(rLockedValid.status, 423);
+  } finally {
+    await ctx.close();
+  }
+});

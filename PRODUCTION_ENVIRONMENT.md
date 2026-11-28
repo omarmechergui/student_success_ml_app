@@ -76,6 +76,7 @@ Placeholder strings containing `change-me`, `dev-insecure`, `dev-only`, or `plac
 - `INTERNAL_SERVICE_SECRET`
 - `MPLBACKEND=Agg`
 - `CORS_ORIGINS` (internal fallback; browser traffic goes through Gateway)
+- **Dev Binding Note:** If running `uvicorn backend.main:app` directly in local development without `ENV=production` or `INTERNAL_SERVICE_SECRET`, always bind to `127.0.0.1` only (never `0.0.0.0`).
 
 ### Frontend (`frontend/`)
 - `VITE_API_URL=/` (build-time variable in `frontend/Dockerfile`; routes `/api/*` and `/auth/*` same-origin through Nginx reverse proxy to Gateway, or set to `https://api.example.com` for split-origin deployment).

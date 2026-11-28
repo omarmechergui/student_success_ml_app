@@ -20,6 +20,8 @@ Only the `frontend` (Nginx reverse proxy) port (`APP_PORT`, default `8080`, behi
 - `edge_net`: Connects `frontend` (Nginx) -> `gateway:8080`.
 - `internal_net` (`internal: true`): Connects `gateway` -> `auth:4001`, `history:4002`, `ml:8000` (and optional `mongodb:27017`). None of `auth`, `history`, `ml`, or `mongodb` publish host ports.
 
+> **Single-Replica Rate-Limiting Note:** `gateway` (`authRateLimiter`: 40 req/15 min, `predictRateLimiter`: 90 req/1 min) and `auth` (`authLimiter`: 25 req/15 min) use `express-rate-limit` with in-memory per-process stores. This architecture assumes a **single instance** of `gateway` and `auth` as defined in `docker-compose.yml`. Do **not** horizontally scale `gateway` or `auth` to multiple replicas without configuring a shared rate-limit store (e.g., Redis).
+
 ---
 
 ## 3. Configure Environment & Secrets

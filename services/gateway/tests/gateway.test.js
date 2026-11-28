@@ -846,3 +846,87 @@ test("Gateway production config fails closed on placeholders/wildcards and /api/
     await authSrv.close();
   }
 });
+
+test("Client IP forwarding isolates Auth rate limits per client, prevents X-Forwarded-For spoofing, and sets no-store on /api/dashboard", async () => {
+  const sharedSecret = "gw-ip-isolation-secret";
+  const jwtSecret = "gw-ip-isolation-jwt-secret-min-32-chars";
+  const memDb = createMemoryDb();
+
+  const authCfg = loadAuthConfig({
+    loadEnv: false,
+    internalServiceSecret: sharedSecret,
+    jwtAccessSecret: jwtSecret,
+    trustProxy: 1,
+    enableRateLimit: true,
+  });
+  const authDb = new AuthDatabaseManager(authCfg, { memoryDb: memDb });
+  await authDb.ensureIndexes();
+  const authSrv = await listen(createAuthApp(authCfg, authDb));
+
+  const histCfg = loadHistoryConfig({ loadEnv: false, internalServiceSecret: sharedSecret });
+  const histDb = new HistoryDatabaseManager(histCfg, { memoryDb: memDb });
+  await histDb.ensureIndexes();
+  const histSrv = await listen(createHistoryApp(histCfg, histDb));
+
+  const mlSrv = await listen(createStubMlApp(sharedSecret));
+  const gwCfg = loadGatewayConfig({
+    loadEnv: false,
+    authServiceUrl: authSrv.url,
+    mlServiceUrl: mlSrv.url,
+    historyServiceUrl: histSrv.url,
+    internalServiceSecret: sharedSecret,
+    jwtAccessSecret: jwtSecret,
+    trustProxy: 1,
+    enableRateLimit: true,
+  });
+  const gwSrv = await listen(createGatewayApp(gwCfg));
+
+  try {
+    // 1. /api/dashboard and analytics routes carry Cache-Control: no-store, private
+    const rDash = await fetch(`${gwSrv.url}/api/dashboard`);
+    assert.equal(rDash.status, 200);
+    assert.equal(rDash.headers.get("cache-control"), "no-store, private");
+    assert.equal(rDash.headers.get("pragma"), "no-cache");
+
+    const rDataset = await fetch(`${gwSrv.url}/api/dataset/overview`);
+    assert.equal(rDataset.status, 401);
+    assert.equal(rDataset.headers.get("cache-control"), "no-store, private");
+
+    // 2. Client A exhausts Auth Service's 25-request limit -> Client A gets 429 on 26th
+    for (let i = 0; i < 25; i += 1) {
+      const r = await fetch(`${gwSrv.url}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.10" },
+        body: JSON.stringify({ email: "nobody@school.edu", password: "WrongPassword123!" }),
+      });
+      assert.equal(r.status, 401);
+    }
+    const rClientA26 = await fetch(`${gwSrv.url}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.10" },
+      body: JSON.stringify({ email: "nobody@school.edu", password: "WrongPassword123!" }),
+    });
+    assert.equal(rClientA26.status, 429);
+
+    // 3. Client B (different verified IP) is NOT locked out
+    const rClientB = await fetch(`${gwSrv.url}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.11" },
+      body: JSON.stringify({ email: "nobody@school.edu", password: "WrongPassword123!" }),
+    });
+    assert.equal(rClientB.status, 401);
+
+    // 4. Spoofing leftmost X-Forwarded-For cannot bypass Client A's rate limit (rightmost hop 198.51.100.10 is used)
+    const rSpoofed = await fetch(`${gwSrv.url}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": "203.0.113.77, 198.51.100.10" },
+      body: JSON.stringify({ email: "nobody@school.edu", password: "WrongPassword123!" }),
+    });
+    assert.equal(rSpoofed.status, 429);
+  } finally {
+    await gwSrv.close();
+    await mlSrv.close();
+    await histSrv.close();
+    await authSrv.close();
+  }
+});
