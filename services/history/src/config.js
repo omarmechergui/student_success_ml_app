@@ -23,7 +23,7 @@ function isLocalhostMongoUri(uri) {
 
 export function loadHistoryConfig(overrides = {}) {
   if (overrides.loadEnv !== false) {
-    dotenv.config({ path: path.join(SERVICE_ROOT, ".env"), override: false });
+    dotenv.config({ path: path.join(SERVICE_ROOT, ".env"), override: false, quiet: true });
   }
   const nodeEnv = String(overrides.nodeEnv ?? process.env.NODE_ENV ?? "development").trim().toLowerCase();
   const rawInternalSecret = String(
