@@ -39,7 +39,7 @@ function isValidHttpUrl(raw) {
 
 export function loadGatewayConfig(overrides = {}) {
   if (overrides.loadEnv !== false) {
-    dotenv.config({ path: path.join(SERVICE_ROOT, ".env"), override: false });
+    dotenv.config({ path: path.join(SERVICE_ROOT, ".env"), override: false, quiet: true });
   }
   const nodeEnv = String(overrides.nodeEnv ?? process.env.NODE_ENV ?? "development").trim().toLowerCase();
   const rawJwtSecret = String(overrides.jwtAccessSecret ?? process.env.JWT_ACCESS_SECRET ?? "").trim();

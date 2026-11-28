@@ -101,7 +101,7 @@ export default function FeatureImportancePage() {
               <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
               <XAxis type="number" tick={{ fontSize: 11, fill: "#334155" }} />
               <YAxis dataKey="name" type="category" width={210} tick={{ fontSize: 11, fill: "#334155" }} />
-              <Tooltip formatter={(val, _n, p) => [`${val} (±${p.payload.std})`, "ROC-AUC Drop"]} />
+              <Tooltip formatter={(val, _n, p) => [`${val} (±${p?.payload?.std ?? 0})`, "ROC-AUC Drop"]} />
               <Bar dataKey="importance" fill="#2563eb" radius={[0, 4, 4, 0]} />
             </BarChart>
           </ResponsiveContainer>

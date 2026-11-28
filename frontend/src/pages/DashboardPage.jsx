@@ -5,10 +5,10 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
-  Cell,
   Legend,
   Line,
   LineChart,
+  Rectangle,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -391,11 +391,14 @@ export default function DashboardPage() {
                 <XAxis dataKey="name" tick={{ fontSize: 12, fill: "#334155" }} />
                 <YAxis tick={{ fontSize: 12, fill: "#334155" }} />
                 <Tooltip formatter={(v) => [`${v} students`, "Count"]} />
-                <Bar dataKey="count" radius={[6, 6, 0, 0]} barSize={64}>
-                  {class_distribution.map((entry, index) => (
-                    <Cell key={entry.name} fill={index === 0 ? "#16a34a" : "#ea580c"} />
-                  ))}
-                </Bar>
+                <Bar
+                  dataKey="count"
+                  radius={[6, 6, 0, 0]}
+                  barSize={64}
+                  shape={(props) => (
+                    <Rectangle {...props} fill={props.index === 0 ? "#16a34a" : "#ea580c"} />
+                  )}
+                />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -439,7 +442,7 @@ export default function DashboardPage() {
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                 <XAxis dataKey="label" tick={{ fontSize: 12, fill: "#334155" }} />
                 <YAxis domain={[0, 100]} unit="%" tick={{ fontSize: 12, fill: "#334155" }} />
-                <Tooltip formatter={(v, _n, p) => [`${v}% (n=${p.payload.students})`, "Success Rate"]} />
+                <Tooltip formatter={(v, _n, p) => [`${v}% (n=${p?.payload?.students ?? 0})`, "Success Rate"]} />
                 <Bar dataKey="success_rate" fill="#1d4ed8" radius={[6, 6, 0, 0]} barSize={48} />
               </BarChart>
             </ResponsiveContainer>
@@ -455,7 +458,7 @@ export default function DashboardPage() {
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                 <XAxis dataKey="label" tick={{ fontSize: 12, fill: "#334155" }} />
                 <YAxis domain={[0, 100]} unit="%" tick={{ fontSize: 12, fill: "#334155" }} />
-                <Tooltip formatter={(v, _n, p) => [`${v}% (n=${p.payload.students})`, "Success Rate"]} />
+                <Tooltip formatter={(v, _n, p) => [`${v}% (n=${p?.payload?.students ?? 0})`, "Success Rate"]} />
                 <Bar dataKey="success_rate" fill="#ea580c" radius={[6, 6, 0, 0]} barSize={48} />
               </BarChart>
             </ResponsiveContainer>

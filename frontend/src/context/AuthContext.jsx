@@ -39,23 +39,28 @@ export function AuthProvider({ children }) {
     window.dispatchEvent(new Event("db-status-changed"));
   }, []);
 
-  if (!coordinatorRef.current) {
-    coordinatorRef.current = createSessionCoordinator({
-      refreshFn: () => api.refreshSession(),
-      onSessionUpdated: (sessionData) => applySession(sessionData),
-      onSessionCleared: () => clearSession(),
-    });
-  }
+  const getCoordinator = useCallback(() => {
+    if (!coordinatorRef.current) {
+      coordinatorRef.current = createSessionCoordinator({
+        refreshFn: () => api.refreshSession(),
+        onSessionUpdated: (sessionData) => applySession(sessionData),
+        onSessionCleared: () => clearSession(),
+      });
+    }
+    return coordinatorRef.current;
+  }, [applySession, clearSession]);
 
   useEffect(() => {
+    getCoordinator();
     return () => {
       coordinatorRef.current?.close();
+      coordinatorRef.current = null;
     };
-  }, []);
+  }, [getCoordinator]);
 
   const refresh = useCallback(async () => {
-    return coordinatorRef.current.coordinateRefresh(tokenRef.current);
-  }, []);
+    return getCoordinator().coordinateRefresh(tokenRef.current);
+  }, [getCoordinator]);
 
   useEffect(() => {
     configureApiAuth({
@@ -85,20 +90,20 @@ export function AuthProvider({ children }) {
     async ({ email, password }) => {
       const res = await api.login({ email, password });
       applySession(res);
-      coordinatorRef.current.notifyLogin(res);
+      getCoordinator().notifyLogin(res);
       return res.user;
     },
-    [applySession]
+    [applySession, getCoordinator]
   );
 
   const register = useCallback(
     async ({ email, display_name, password }) => {
       const res = await api.register({ email, display_name, password });
       applySession(res);
-      coordinatorRef.current.notifyLogin(res);
+      getCoordinator().notifyLogin(res);
       return res.user;
     },
-    [applySession]
+    [applySession, getCoordinator]
   );
 
   const logout = useCallback(async () => {
@@ -108,9 +113,9 @@ export function AuthProvider({ children }) {
       // Clear client state even if network failed
     } finally {
       clearSession();
-      coordinatorRef.current.notifyLogout();
+      getCoordinator().notifyLogout();
     }
-  }, [clearSession]);
+  }, [clearSession, getCoordinator]);
 
   const role = user?.role || "guest";
   const value = {
