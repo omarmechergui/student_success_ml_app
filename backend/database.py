@@ -31,6 +31,7 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATABASE_NAME = "student_success_predictor"
 PREDICTION_HISTORY_COLLECTION = "prediction_history"
 DATASET_METADATA_COLLECTION = "dataset_metadata"
+STUDENT_DATASET_COLLECTION = "student_dataset_records"
 
 PREDICTION_ID_PATTERN = re.compile(r"^pred_[0-9a-f]{32}$")
 SAFE_DB_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -227,7 +228,18 @@ class MongoDatabaseManager:
             if env_path.exists():
                 load_dotenv(env_path, override=False)
 
-        self._uri = (uri if uri is not None else os.getenv("MONGODB_URI", "")).strip()
+        if uri is not None:
+            self._uri = uri.strip()
+        else:
+            env_mongo = os.getenv("MONGODB_URI", "").strip()
+            env_db_url = os.getenv("DATABASE_URL", "").strip()
+            self._uri = env_mongo or env_db_url
+        if (
+            os.getenv("ENV", "").strip().lower() == "production"
+            and os.getenv("ML_PURE_INFERENCE", "").strip().lower() != "true"
+            and re.search(r"(?://|@|,)(?:localhost|127\.0\.0\.1|\[::1\])(?::|/|\?|,|$)", self._uri, re.IGNORECASE)
+        ):
+            raise PersistenceValidationError("Localhost MONGODB_URI is disallowed in production.")
         raw_db_name = (
             database_name
             if database_name is not None
@@ -357,6 +369,18 @@ class MongoDatabaseManager:
             name="ux_dataset_name_hash",
         )
         meta_col.create_index([("imported_at", DESCENDING)], name="ix_imported_at_desc")
+
+        dataset_col = self._db[STUDENT_DATASET_COLLECTION]
+        dataset_col.create_index([("record_id", ASCENDING)], unique=True, name="ux_dataset_record_id")
+        dataset_col.create_index(
+            [("dataset_hash", ASCENDING), ("row_index", ASCENDING)],
+            unique=True,
+            name="ux_dataset_hash_row_index",
+        )
+        dataset_col.create_index(
+            [("dataset_version", ASCENDING), ("result", ASCENDING)],
+            name="ix_dataset_version_result",
+        )
         self._indexes_ready = True
 
     def get_collection(self, name: str) -> Any:

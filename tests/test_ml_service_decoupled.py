@@ -6,9 +6,10 @@ import os
 from fastapi.testclient import TestClient
 
 from backend.database import MongoDatabaseManager
-from backend.main import app, get_state, set_state
+from backend.main import app, get_state, set_state, validate_production_environment
 from backend.service import MLBackendState
 from tests.test_mongodb_integration import _FakeMongoClient, _sample_early_features
+import pytest
 
 
 def test_ml_service_internal_token_and_pure_inference_mode(monkeypatch) -> None:
@@ -27,9 +28,17 @@ def test_ml_service_internal_token_and_pure_inference_mode(monkeypatch) -> None:
     try:
         client = TestClient(app)
 
-        # /health & /api/health remain accessible for liveness checks
+        # /health, /api/health, and /ready remain accessible for liveness/readiness checks
         assert client.get("/health").status_code == 200
         assert client.get("/api/health").status_code == 200
+        assert client.get("/ready").status_code == 200
+
+        # Dataset CSV and model artifacts must NOT be exposed publicly or internally
+        assert client.get("/student_data_original.csv").status_code == 403
+        assert client.get("/models/midterm_pipeline.joblib").status_code == 403
+        headers = {"x-internal-service-token": "ml-internal-secret"}
+        assert client.get("/student_data_original.csv", headers=headers).status_code == 404
+        assert client.get("/models/midterm_pipeline.joblib", headers=headers).status_code == 404
 
         # Direct calls without internal secret rejected with 403
         assert client.get("/api/features?mode=early").status_code == 403
@@ -39,7 +48,6 @@ def test_ml_service_internal_token_and_pure_inference_mode(monkeypatch) -> None:
         )
 
         # Authorized internal calls work & do NOT write to prediction_history
-        headers = {"x-internal-service-token": "ml-internal-secret"}
         r_pred = client.post(
             "/api/predict",
             headers=headers,
@@ -67,3 +75,25 @@ def test_ml_service_internal_token_and_pure_inference_mode(monkeypatch) -> None:
         )
     finally:
         set_state(orig_state)
+
+
+def test_ml_service_production_startup_validation(monkeypatch) -> None:
+    monkeypatch.setenv("ENV", "production")
+    monkeypatch.setenv("ML_PURE_INFERENCE", "true")
+    monkeypatch.setenv("INTERNAL_SERVICE_SECRET", "change-me-dev-only-internal-secret")
+    with pytest.raises(RuntimeError, match="INTERNAL_SERVICE_SECRET"):
+        validate_production_environment()
+
+    monkeypatch.setenv("INTERNAL_SERVICE_SECRET", "StrongProductionSecretValue123!")
+    monkeypatch.setenv("ML_PURE_INFERENCE", "false")
+    monkeypatch.delenv("MONGODB_URI", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with pytest.raises(RuntimeError, match="MONGODB_URI"):
+        validate_production_environment()
+
+    monkeypatch.setenv("MONGODB_URI", "mongodb://localhost:27017")
+    with pytest.raises(RuntimeError, match="Localhost MONGODB_URI"):
+        validate_production_environment()
+
+    monkeypatch.setenv("ML_PURE_INFERENCE", "true")
+    validate_production_environment()

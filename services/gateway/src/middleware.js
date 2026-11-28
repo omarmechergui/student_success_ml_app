@@ -2,6 +2,17 @@ import crypto from "node:crypto";
 import jwt from "jsonwebtoken";
 
 const SAFE_ROLES = new Set(["admin", "user"]);
+const TOKEN_OPTIONAL_AUTH_PATHS = new Set([
+  "/api/auth/refresh",
+  "/auth/refresh",
+  "/api/auth/logout",
+  "/auth/logout",
+]);
+
+function normalizePath(reqPath) {
+  if (!reqPath || reqPath === "/") return "/";
+  return reqPath.replace(/\/+$/, "") || "/";
+}
 
 export function stripSpoofedInternalHeaders(req, _res, next) {
   delete req.headers["x-internal-service-token"];
@@ -14,6 +25,13 @@ export function stripSpoofedInternalHeaders(req, _res, next) {
 
 export function resolveActorMiddleware(config) {
   return async (req, res, next) => {
+    // Refresh and logout authenticate via HttpOnly refresh cookie + CSRF validation in Auth Service;
+    // never reject these routes solely because the client also sent an expired access token.
+    if (req.method === "POST" && TOKEN_OPTIONAL_AUTH_PATHS.has(normalizePath(req.path))) {
+      req.actor = { userId: null, role: "guest", isAuthenticated: false };
+      return next();
+    }
+
     const authHeader = req.get("authorization") || "";
     if (!authHeader) {
       req.actor = { userId: null, role: "guest", isAuthenticated: false };
@@ -52,7 +70,7 @@ export function resolveActorMiddleware(config) {
       }
       const stateRes = await fetch(
         `${config.authServiceUrl}/internal/users/${encodeURIComponent(userId)}/session-state`,
-        { headers, signal: AbortSignal.timeout(Math.min(config.downstreamTimeoutMs || 3000, 3000)) }
+        { headers, signal: AbortSignal.timeout(config.downstreamTimeoutMs || 5000) }
       );
       if (stateRes.status === 401 || stateRes.status === 404) {
         return res.status(401).json({ detail: "User session is invalid or no longer exists." });

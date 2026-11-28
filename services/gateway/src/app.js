@@ -58,7 +58,7 @@ function validatePredictPayload(rawBody, isAdmin) {
   };
 }
 
-function buildInternalHeaders(req, config, extra = {}) {
+function buildInternalHeaders(req, config, extra = {}, { forwardAuthHeader = true } = {}) {
   const headers = {
     "x-correlation-id": req.correlationId || "",
     "x-actor-role": req.actor?.role || "guest",
@@ -70,7 +70,7 @@ function buildInternalHeaders(req, config, extra = {}) {
   if (config.internalServiceSecret) {
     headers["x-internal-service-token"] = config.internalServiceSecret;
   }
-  if (req.headers.authorization) {
+  if (forwardAuthHeader && req.headers.authorization) {
     headers.authorization = req.headers.authorization;
   }
   if (req.headers.cookie) {
@@ -128,6 +128,7 @@ export function createGatewayApp(config) {
   const app = express();
   app.disable("x-powered-by");
   app.set("query parser", "simple");
+  app.set("trust proxy", config.trustProxy ?? false);
   app.use(
     helmet({
       frameguard: { action: "deny" },
@@ -143,6 +144,27 @@ export function createGatewayApp(config) {
   app.use(express.json({ limit: "128kb" }));
   app.use(cookieParser());
   app.use(stripSpoofedInternalHeaders);
+
+  if (config.enableAccessLog) {
+    app.use((req, res, next) => {
+      const start = Date.now();
+      res.on("finish", () => {
+        console.log(
+          JSON.stringify({
+            timestamp: new Date().toISOString(),
+            level: res.statusCode >= 500 ? "error" : "info",
+            service: "api-gateway",
+            correlation_id: req.correlationId || null,
+            method: req.method,
+            path: req.path,
+            status: res.statusCode,
+            duration_ms: Date.now() - start,
+          })
+        );
+      });
+      next();
+    });
+  }
 
   const setNoStoreHeaders = (_req, res, next) => {
     res.setHeader("Cache-Control", "no-store, private");
@@ -181,7 +203,11 @@ export function createGatewayApp(config) {
       })
     : (_req, _res, next) => next();
 
-  const proxySimple = (targetBase, targetPathBuilder, { timeoutMs = config.downstreamTimeoutMs, forwardCookies = false } = {}) => {
+  const proxySimple = (
+    targetBase,
+    targetPathBuilder,
+    { timeoutMs = config.downstreamTimeoutMs, forwardCookies = false, forwardAuthHeader = true } = {}
+  ) => {
     return async (req, res) => {
       try {
         const subPath = typeof targetPathBuilder === "function" ? targetPathBuilder(req) : targetPathBuilder;
@@ -190,7 +216,8 @@ export function createGatewayApp(config) {
         const headers = buildInternalHeaders(
           req,
           config,
-          hasBody ? { "content-type": "application/json" } : {}
+          hasBody ? { "content-type": "application/json" } : {},
+          { forwardAuthHeader }
         );
         const { response, data } = await callJsonService(url, {
           method: req.method,
@@ -208,52 +235,60 @@ export function createGatewayApp(config) {
     };
   };
 
-  // --- Public Sanitized Health Check (no internal topology leaked to Guests/Users) ---
-  app.get("/api/health", async (_req, res) => {
+  // --- Public Sanitized Health & Readiness Checks (no internal topology leaked to Guests/Users) ---
+  const probeService = async (url, timeoutMs = Math.max(config.downstreamTimeoutMs || 5000, 5000)) => {
     try {
-      const { response, data } = await callJsonService(`${config.mlServiceUrl}/api/health`, {
-        timeoutMs: 2500,
-      });
-      const mlInfo = data || {};
-      return res.status(response.ok ? 200 : 503).json({
-        status: response.ok ? "ok" : "degraded",
-        dataset: mlInfo.dataset || "student_data_original.csv",
-        rows: mlInfo.rows ?? 395,
-        columns: mlInfo.columns ?? 33,
-      });
+      const { response, data } = await callJsonService(url, { timeoutMs });
+      return { ok: response.ok, status: response.status, data };
     } catch {
-      return res.status(503).json({
-        status: "degraded",
-        dataset: "student_data_original.csv",
-        rows: 395,
-        columns: 33,
-      });
+      return { ok: false, status: 503, data: null };
     }
+  };
+
+  app.get("/api/health", async (_req, res) => {
+    const [ml, auth, history] = await Promise.all([
+      probeService(`${config.mlServiceUrl}/api/health`),
+      probeService(`${config.authServiceUrl}/health`),
+      probeService(`${config.historyServiceUrl}/health`),
+    ]);
+    const mlInfo = ml.data || {};
+    const allServicesUp = ml.ok && auth.ok && history.ok;
+    return res.status(allServicesUp ? 200 : 503).json({
+      status: allServicesUp ? "ok" : "degraded",
+      dataset: mlInfo.dataset || "student_data_original.csv",
+      rows: mlInfo.rows ?? 395,
+      columns: mlInfo.columns ?? 33,
+    });
+  });
+
+  app.get("/api/ready", async (_req, res) => {
+    const [ml, auth, history] = await Promise.all([
+      probeService(`${config.mlServiceUrl}/ready`),
+      probeService(`${config.authServiceUrl}/ready`),
+      probeService(`${config.historyServiceUrl}/ready`),
+    ]);
+    const ready = ml.ok && auth.ok && history.ok;
+    return res.status(ready ? 200 : 503).json({
+      status: ready ? "ready" : "not_ready",
+    });
   });
 
   // --- Admin System Monitoring & Full Service Health ---
   app.get("/api/admin/system-health", requireAdmin, async (_req, res) => {
-    const check = async (url) => {
-      try {
-        const { response, data } = await callJsonService(url, { timeoutMs: 2500 });
-        return { ok: response.ok, status: response.status, data };
-      } catch {
-        return { ok: false, status: 503, data: null };
-      }
-    };
-
     const [ml, auth, history] = await Promise.all([
-      check(`${config.mlServiceUrl}/api/health`),
-      check(`${config.authServiceUrl}/health`),
-      check(`${config.historyServiceUrl}/health`),
+      probeService(`${config.mlServiceUrl}/api/health`),
+      probeService(`${config.authServiceUrl}/health`),
+      probeService(`${config.historyServiceUrl}/health`),
     ]);
 
     const mlInfo = ml.data || {};
     const histDb = history.data?.database || null;
     const authDb = auth.data?.database || null;
+    const allServicesOk = ml.ok && auth.ok && history.ok;
+    const allDbsConnected = Boolean(authDb?.connected && histDb?.connected);
 
-    res.status(ml.ok ? 200 : 503).json({
-      status: ml.ok && auth.ok && history.ok ? "ok" : "degraded",
+    res.status(allServicesOk ? 200 : 503).json({
+      status: allServicesOk && allDbsConnected ? "ok" : "degraded",
       ml_info: {
         dataset: mlInfo.dataset || "student_data_original.csv",
         rows: mlInfo.rows ?? 395,
@@ -293,10 +328,10 @@ export function createGatewayApp(config) {
 
   // --- Authentication Endpoints (both /api/auth/* and /auth/* paths supported) ---
   const mountAuthRoutes = (prefix) => {
-    app.post(`${prefix}/register`, authRateLimiter, rejectNonJsonContentType, proxySimple(config.authServiceUrl, "/auth/register", { forwardCookies: true }));
-    app.post(`${prefix}/login`, authRateLimiter, rejectNonJsonContentType, proxySimple(config.authServiceUrl, "/auth/login", { forwardCookies: true }));
-    app.post(`${prefix}/refresh`, authRateLimiter, rejectNonJsonContentType, proxySimple(config.authServiceUrl, "/auth/refresh", { forwardCookies: true }));
-    app.post(`${prefix}/logout`, rejectNonJsonContentType, proxySimple(config.authServiceUrl, "/auth/logout", { forwardCookies: true }));
+    app.post(`${prefix}/register`, authRateLimiter, rejectNonJsonContentType, proxySimple(config.authServiceUrl, "/auth/register", { forwardCookies: true, forwardAuthHeader: false }));
+    app.post(`${prefix}/login`, authRateLimiter, rejectNonJsonContentType, proxySimple(config.authServiceUrl, "/auth/login", { forwardCookies: true, forwardAuthHeader: false }));
+    app.post(`${prefix}/refresh`, authRateLimiter, rejectNonJsonContentType, proxySimple(config.authServiceUrl, "/auth/refresh", { forwardCookies: true, forwardAuthHeader: false }));
+    app.post(`${prefix}/logout`, rejectNonJsonContentType, proxySimple(config.authServiceUrl, "/auth/logout", { forwardCookies: true, forwardAuthHeader: false }));
     app.get(`${prefix}/me`, requireAuth, proxySimple(config.authServiceUrl, "/auth/me"));
     app.post(`${prefix}/change-password`, authRateLimiter, rejectNonJsonContentType, requireAuth, proxySimple(config.authServiceUrl, "/auth/change-password", { forwardCookies: true }));
   };

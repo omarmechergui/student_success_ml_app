@@ -2,15 +2,7 @@ import { useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { AlertCircle, LogIn } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
-
-function sanitizeRedirectPath(rawPath) {
-  if (typeof rawPath !== "string") return "/";
-  const trimmed = rawPath.trim();
-  if (/^\/(?![/\\])[^\s\\]*$/.test(trimmed)) {
-    return trimmed;
-  }
-  return "/";
-}
+import { sanitizeRedirectPath } from "../utils/redirect";
 
 export default function LoginPage() {
   const { login } = useAuth();

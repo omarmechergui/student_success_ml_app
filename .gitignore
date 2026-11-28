@@ -28,6 +28,7 @@ pnpm-debug.log*
 .env
 .env.*
 !.env.example
+!.env.production.example
 
 # IDE and OS
 .vscode/

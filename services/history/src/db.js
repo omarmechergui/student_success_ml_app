@@ -4,12 +4,17 @@ export const PREDICTION_HISTORY_COLLECTION = "prediction_history";
 
 export class HistoryDatabaseManager {
   constructor(config, { clientFactory = null, memoryDb = null } = {}) {
+    if (config.nodeEnv === "production" && memoryDb) {
+      throw new Error("Security configuration error: In-memory database cannot be used in production.");
+    }
     this.config = config;
     this._clientFactory = clientFactory || ((uri, opts) => new MongoClient(uri, opts));
     this._client = null;
     this._db = memoryDb;
     this._connected = Boolean(memoryDb);
     this._indexesReady = false;
+    this._lastReconnectAttemptAt = 0;
+    this._connectPromise = null;
     this._status = memoryDb ? "connected" : config.mongoUri ? "disconnected" : "unconfigured";
     this._message = memoryDb
       ? "Connected to isolated in-memory history store."
@@ -30,41 +35,56 @@ export class HistoryDatabaseManager {
     if (this._db && this._connected && !this.config.mongoUri) {
       return true;
     }
-    if (!this.config.mongoUri) {
-      this._connected = false;
-      this._indexesReady = false;
-      this._status = "unconfigured";
-      this._message = "MONGODB_URI is not configured for History Service.";
-      return false;
+    if (this._connectPromise) {
+      return this._connectPromise;
     }
-    if (!/^mongodb(\+srv)?:\/\//.test(this.config.mongoUri)) {
-      this._connected = false;
-      this._status = "error";
-      this._message = "Invalid MONGODB_URI scheme.";
-      return false;
-    }
-    try {
-      await this.close();
-      this._client = this._clientFactory(this.config.mongoUri, {
-        serverSelectionTimeoutMS: this.config.serverSelectionTimeoutMs,
-        connectTimeoutMS: this.config.serverSelectionTimeoutMs,
-      });
-      await this._client.connect();
-      await this._client.db("admin").command({ ping: 1 });
-      this._db = this._client.db(this.config.databaseName);
-      await this.ensureIndexes();
-      this._connected = true;
-      this._status = "connected";
-      this._message = `Connected to MongoDB database '${this.config.databaseName}'.`;
-      return true;
-    } catch {
-      this._connected = false;
-      this._indexesReady = false;
-      this._db = null;
-      this._status = "error";
-      this._message = "Unable to connect History Service to MongoDB.";
-      return false;
-    }
+    this._connectPromise = (async () => {
+      if (!this.config.mongoUri) {
+        this._connected = false;
+        this._indexesReady = false;
+        this._status = "unconfigured";
+        this._message = "MONGODB_URI is not configured for History Service.";
+        return false;
+      }
+      if (!/^mongodb(\+srv)?:\/\//.test(this.config.mongoUri)) {
+        this._connected = false;
+        this._status = "error";
+        this._message = "Invalid MONGODB_URI scheme.";
+        return false;
+      }
+      this._lastReconnectAttemptAt = Date.now();
+      try {
+        await this.close();
+        this._client = this._clientFactory(this.config.mongoUri, {
+          serverSelectionTimeoutMS: this.config.serverSelectionTimeoutMs,
+          connectTimeoutMS: this.config.serverSelectionTimeoutMs,
+          socketTimeoutMS: 10000,
+          maxPoolSize: 20,
+          retryWrites: true,
+          retryReads: true,
+        });
+        await this._client.connect();
+        await this._client.db("admin").command({ ping: 1 });
+        this._db = this._client.db(this.config.databaseName);
+        if (!this._indexesReady) {
+          await this.ensureIndexes();
+        }
+        this._connected = true;
+        this._status = "connected";
+        this._message = `Connected to MongoDB database '${this.config.databaseName}'.`;
+        return true;
+      } catch {
+        this._connected = false;
+        this._indexesReady = false;
+        this._db = null;
+        this._status = "error";
+        this._message = "Unable to connect History Service to MongoDB.";
+        return false;
+      } finally {
+        this._connectPromise = null;
+      }
+    })();
+    return this._connectPromise;
   }
 
   async ensureIndexes() {
@@ -96,9 +116,16 @@ export class HistoryDatabaseManager {
     this._message = reason;
   }
 
+  async ensureConnected({ cooldownMs = 2000 } = {}) {
+    if (this.connected) return true;
+    if (!this.config.mongoUri) return false;
+    if (Date.now() - this._lastReconnectAttemptAt < cooldownMs) return false;
+    return this.connect();
+  }
+
   async getStatus({ reconnect = false } = {}) {
     if (reconnect && this.config.mongoUri && !this._connected) {
-      await this.connect();
+      await this.ensureConnected();
     } else if (this._client && this._connected) {
       try {
         await this._client.db("admin").command({ ping: 1 });

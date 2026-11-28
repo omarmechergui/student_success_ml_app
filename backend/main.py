@@ -44,47 +44,89 @@ def set_state(state: MLBackendState | None) -> None:
     _state = state
 
 
+def _is_production_env() -> bool:
+    return os.getenv("ENV", "").strip().lower() == "production"
+
+
+def _is_placeholder_secret(val: str) -> bool:
+    low = val.lower()
+    return any(tok in low for tok in ("change-me", "dev-insecure", "dev-only", "placeholder"))
+
+
+def validate_production_environment() -> None:
+    """Fail closed at startup if production security configuration is missing or insecure."""
+    if not _is_production_env():
+        return
+    secret = os.getenv("INTERNAL_SERVICE_SECRET", "").strip()
+    if len(secret) < 16 or _is_placeholder_secret(secret):
+        raise RuntimeError(
+            "Security configuration error: INTERNAL_SERVICE_SECRET must be >= 16 chars and non-placeholder in production."
+        )
+    pure_inf = os.getenv("ML_PURE_INFERENCE", "").strip().lower() == "true"
+    mongo_uri = (os.getenv("MONGODB_URI") or os.getenv("DATABASE_URL") or "").strip()
+    if not pure_inf and not mongo_uri:
+        raise RuntimeError(
+            "Security configuration error: In production, set ML_PURE_INFERENCE=true or configure MONGODB_URI."
+        )
+    if not pure_inf and any(
+        h in mongo_uri.lower() for h in ("//localhost", "@localhost", "//127.0.0.1", "@127.0.0.1", "//[::1]", "@[::1]")
+    ):
+        raise RuntimeError(
+            "Security configuration error: Localhost MONGODB_URI is disallowed in production."
+        )
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    validate_production_environment()
     get_state()
     yield
     if _state is not None:
         _state.db.close()
 
 
+_IS_PROD = _is_production_env()
 app = FastAPI(
     title="Student Success Predictor API",
     version="1.0.0",
     description="REST API wrapping the verified Python Scikit-learn ML pipeline.",
     lifespan=lifespan,
+    docs_url=None if _IS_PROD else "/docs",
+    redoc_url=None if _IS_PROD else "/redoc",
+    openapi_url=None if _IS_PROD else "/openapi.json",
 )
+
+_RAW_CORS = os.getenv(
+    "CORS_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173,http://localhost:8080,http://127.0.0.1:8080",
+)
+_CORS_ORIGINS = [o.strip() for o in _RAW_CORS.split(",") if o.strip() and o.strip() != "*"]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:4173",
-        "http://127.0.0.1:4173",
-        "http://localhost:8080",
-        "http://127.0.0.1:8080",
-    ],
+    allow_origins=_CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
+@app.exception_handler(Exception)
+async def safe_unhandled_exception_handler(_request: Request, _exc: Exception):
+    return JSONResponse(status_code=500, content={"detail": "Internal ML service error."})
+
+
 @app.middleware("http")
 async def verify_internal_service_token(request: Request, call_next):
     expected_secret = os.getenv("INTERNAL_SERVICE_SECRET", "").strip()
+    is_prod = _is_production_env()
     require_secret = (
         bool(expected_secret)
         or os.getenv("ML_PURE_INFERENCE", "").strip().lower() == "true"
-        or os.getenv("ENV", "").strip().lower() == "production"
+        or is_prod
     )
-    if require_secret and request.url.path not in ("/health", "/api/health"):
-        if not expected_secret:
+    if require_secret and request.url.path not in ("/health", "/api/health", "/ready"):
+        if not expected_secret or (is_prod and (len(expected_secret) < 16 or _is_placeholder_secret(expected_secret))):
             return JSONResponse(
                 status_code=503,
                 content={"detail": "Internal service authentication is not configured."},
@@ -111,6 +153,17 @@ def api_health() -> dict[str, Any]:
         return get_state().get_health()
     except DatasetValidationError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/ready")
+def api_ready() -> JSONResponse:
+    try:
+        info = get_state().get_health()
+        if info.get("status") != "ok" or not info.get("midterm_artifact_loaded", False):
+            return JSONResponse(status_code=503, content={"status": "not_ready"})
+        return JSONResponse(status_code=200, content={"status": "ready", "dataset": info.get("dataset")})
+    except Exception:
+        return JSONResponse(status_code=503, content={"status": "not_ready"})
 
 
 @app.get("/api/database/status")

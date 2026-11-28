@@ -14,11 +14,33 @@ function matchesFilter(doc, filter = {}) {
       if (!val.some((sub) => matchesFilter(doc, sub))) return false;
       continue;
     }
+    if (key === "$and") {
+      if (!val.every((sub) => matchesFilter(doc, sub))) return false;
+      continue;
+    }
     const actual = doc[key];
     if (val && typeof val === "object" && !(val instanceof Date) && !(val instanceof ObjectId)) {
       if ("$regex" in val) {
         const rx = new RegExp(val.$regex, val.$options || "");
         if (typeof actual !== "string" || !rx.test(actual)) return false;
+      }
+      if ("$gt" in val) {
+        const aTime = actual instanceof Date ? actual.getTime() : actual;
+        const bTime = val.$gt instanceof Date ? val.$gt.getTime() : val.$gt;
+        if (actual === null || actual === undefined || !(aTime > bTime)) return false;
+      }
+      if ("$gte" in val) {
+        const aTime = actual instanceof Date ? actual.getTime() : actual;
+        const bTime = val.$gte instanceof Date ? val.$gte.getTime() : val.$gte;
+        if (actual === null || actual === undefined || !(aTime >= bTime)) return false;
+      }
+      if ("$lte" in val) {
+        const aTime = actual instanceof Date ? actual.getTime() : actual;
+        const bTime = val.$lte instanceof Date ? val.$lte.getTime() : val.$lte;
+        if (actual === null || actual === undefined || !(aTime <= bTime)) return false;
+      }
+      if ("$ne" in val && actual === val.$ne) {
+        return false;
       }
     } else if (actual !== val) {
       return false;
@@ -363,10 +385,71 @@ test("Security regressions: fail-closed internal secret, production config check
       loadAuthConfig({
         loadEnv: false,
         nodeEnv: "production",
+        jwtAccessSecret: "change-me-dev-only-access-secret-min-32-chars",
+        internalServiceSecret: "StrongInternalSecret123!",
+        mongoUri: "mongodb://127.0.0.1:27017",
+      }),
+    /JWT_ACCESS_SECRET/
+  );
+  assert.throws(
+    () =>
+      loadAuthConfig({
+        loadEnv: false,
+        nodeEnv: "production",
         jwtAccessSecret: "StrongEnoughProdSecretWith32PlusCharacters!",
         internalServiceSecret: "",
       }),
     /INTERNAL_SERVICE_SECRET/
+  );
+  assert.throws(
+    () =>
+      loadAuthConfig({
+        loadEnv: false,
+        nodeEnv: "production",
+        jwtAccessSecret: "StrongEnoughProdSecretWith32PlusCharacters!",
+        internalServiceSecret: "StrongInternalSecret123!",
+        mongoUri: "",
+      }),
+    /MONGODB_URI/
+  );
+  assert.throws(
+    () =>
+      loadAuthConfig({
+        loadEnv: false,
+        nodeEnv: "production",
+        jwtAccessSecret: "StrongEnoughProdSecretWith32PlusCharacters!",
+        internalServiceSecret: "StrongInternalSecret123!",
+        mongoUri: "mongodb://mongo-prod.internal:27017",
+        cookieSecure: false,
+      }),
+    /COOKIE_SECURE/
+  );
+  assert.throws(
+    () =>
+      loadAuthConfig({
+        loadEnv: false,
+        nodeEnv: "production",
+        jwtAccessSecret: "StrongEnoughProdSecretWith32PlusCharacters!",
+        internalServiceSecret: "StrongInternalSecret123!",
+        mongoUri: "mongodb://localhost:27017",
+        cookieSecure: true,
+      }),
+    /Localhost MONGODB_URI/
+  );
+  assert.throws(
+    () =>
+      new AuthDatabaseManager(
+        loadAuthConfig({
+          loadEnv: false,
+          nodeEnv: "production",
+          jwtAccessSecret: "StrongEnoughProdSecretWith32PlusCharacters!",
+          internalServiceSecret: "StrongInternalSecret123!",
+          mongoUri: "mongodb://mongo-prod.internal:27017",
+          cookieSecure: true,
+        }),
+        { memoryDb: createMemoryDb() }
+      ),
+    /In-memory database cannot be used in production/
   );
 
   // Unconfigured internalServiceSecret must fail closed (503) rather than open
@@ -444,5 +527,337 @@ test("Security regressions: fail-closed internal secret, production config check
     assert.equal(updatedUser.locked_until, null);
   } finally {
     await ctx.close();
+  }
+});
+
+test("Refresh token concurrency, expiration, disabled user, password change, and DB failure resilience", async () => {
+  const ctx = await startTestAuthServer();
+  const internalHeaders = {
+    "content-type": "application/json",
+    "x-internal-service-token": "test-internal-secret",
+  };
+
+  try {
+    // Register user for rotation & concurrency tests
+    const rReg = await fetch(`${ctx.baseUrl}/auth/register`, {
+      method: "POST",
+      headers: internalHeaders,
+      body: JSON.stringify({
+        email: "race@school.edu",
+        display_name: "Race Tester",
+        password: "Password123!",
+      }),
+    });
+    assert.equal(rReg.status, 201);
+    const regBody = await rReg.json();
+    const initialCookie = extractCookie(
+      rReg.headers.getSetCookie?.() || rReg.headers.get("set-cookie"),
+      REFRESH_COOKIE_NAME
+    );
+    assert.ok(initialCookie);
+
+    // 1. Deterministic concurrency race: force two simultaneous /auth/refresh requests
+    // to both read the unrevoked token via findOne before either reaches updateOne.
+    const refreshCol = ctx.dbManager.refreshTokens();
+    const origFindOne = refreshCol.findOne.bind(refreshCol);
+    const origUpdateOne = refreshCol.updateOne.bind(refreshCol);
+    const capturedUpdateFilters = [];
+    let barrierReads = 0;
+    let releaseBarrier;
+    const bothReadPromise = new Promise((resolve) => {
+      releaseBarrier = resolve;
+    });
+
+    refreshCol.findOne = async (filter) => {
+      const doc = await origFindOne(filter);
+      if (filter && "token_hash" in filter && !("token_id" in filter)) {
+        barrierReads += 1;
+        if (barrierReads <= 2) {
+          if (barrierReads === 2) {
+            releaseBarrier();
+          } else {
+            await bothReadPromise;
+          }
+        }
+      }
+      return doc;
+    };
+    refreshCol.updateOne = async (filter, update) => {
+      capturedUpdateFilters.push({ filter, update });
+      return origUpdateOne(filter, update);
+    };
+
+    const [resA, resB] = await Promise.all([
+      fetch(`${ctx.baseUrl}/auth/refresh`, {
+        method: "POST",
+        headers: { ...internalHeaders, cookie: `${REFRESH_COOKIE_NAME}=${initialCookie}` },
+      }),
+      fetch(`${ctx.baseUrl}/auth/refresh`, {
+        method: "POST",
+        headers: { ...internalHeaders, cookie: `${REFRESH_COOKIE_NAME}=${initialCookie}` },
+      }),
+    ]);
+
+    refreshCol.findOne = origFindOne;
+    refreshCol.updateOne = origUpdateOne;
+
+    const statuses = [resA.status, resB.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [200, 401]);
+
+    // Verify atomic CAS filter checked token_id, token_hash, revoked_at: null, expires_at: { $gt }
+    const casCalls = capturedUpdateFilters.filter((c) => "replaced_by_token_id" in (c.update?.$set || {}));
+    assert.ok(casCalls.length >= 2);
+    for (const { filter: f } of casCalls) {
+      assert.ok(f.token_id);
+      assert.ok(f.token_hash);
+      assert.equal(f.revoked_at, null);
+      assert.ok(f.expires_at && f.expires_at.$gt instanceof Date);
+    }
+
+    // At most one replacement token created for the user's family
+    const allTokens = await refreshCol.find({ user_id: regBody.user.user_id }).toArray();
+    assert.equal(allTokens.length, 2, "Exactly 1 initial token + 1 replacement token must exist");
+
+    // Because concurrent reuse was detected by the losing request, the family is revoked;
+    // using the winning replacement cookie is rejected (forcing safe re-login).
+    const winnerRes = resA.status === 200 ? resA : resB;
+    const winnerCookie = extractCookie(
+      winnerRes.headers.getSetCookie?.() || winnerRes.headers.get("set-cookie"),
+      REFRESH_COOKIE_NAME
+    );
+    assert.ok(winnerCookie);
+    const rPostRaceUse = await fetch(`${ctx.baseUrl}/auth/refresh`, {
+      method: "POST",
+      headers: { ...internalHeaders, cookie: `${REFRESH_COOKIE_NAME}=${winnerCookie}` },
+    });
+    assert.equal(rPostRaceUse.status, 401);
+
+    // 2. Fresh login -> expired token cannot be rotated
+    const rLogin2 = await fetch(`${ctx.baseUrl}/auth/login`, {
+      method: "POST",
+      headers: internalHeaders,
+      body: JSON.stringify({ email: "race@school.edu", password: "Password123!" }),
+    });
+    assert.equal(rLogin2.status, 200);
+    const cookieExp = extractCookie(
+      rLogin2.headers.getSetCookie?.() || rLogin2.headers.get("set-cookie"),
+      REFRESH_COOKIE_NAME
+    );
+    await refreshCol.updateMany(
+      { user_id: regBody.user.user_id, revoked_at: null },
+      { $set: { expires_at: new Date(Date.now() - 1000) } }
+    );
+    const rExpired = await fetch(`${ctx.baseUrl}/auth/refresh`, {
+      method: "POST",
+      headers: { ...internalHeaders, cookie: `${REFRESH_COOKIE_NAME}=${cookieExp}` },
+    });
+    assert.equal(rExpired.status, 401);
+
+    // 3. Fresh login -> password change invalidates existing refresh sessions
+    const rLogin3 = await fetch(`${ctx.baseUrl}/auth/login`, {
+      method: "POST",
+      headers: internalHeaders,
+      body: JSON.stringify({ email: "race@school.edu", password: "Password123!" }),
+    });
+    const login3Body = await rLogin3.json();
+    const cookiePw = extractCookie(
+      rLogin3.headers.getSetCookie?.() || rLogin3.headers.get("set-cookie"),
+      REFRESH_COOKIE_NAME
+    );
+    const rPwChange = await fetch(`${ctx.baseUrl}/auth/change-password`, {
+      method: "POST",
+      headers: { ...internalHeaders, authorization: `Bearer ${login3Body.access_token}` },
+      body: JSON.stringify({ current_password: "Password123!", new_password: "NewPassword456!" }),
+    });
+    assert.equal(rPwChange.status, 200);
+    const rRefreshAfterPw = await fetch(`${ctx.baseUrl}/auth/refresh`, {
+      method: "POST",
+      headers: { ...internalHeaders, cookie: `${REFRESH_COOKIE_NAME}=${cookiePw}` },
+    });
+    assert.equal(rRefreshAfterPw.status, 401);
+
+    // 4. Fresh login -> DB failure during successor insertOne fails securely without reactivating old token
+    const rLogin4 = await fetch(`${ctx.baseUrl}/auth/login`, {
+      method: "POST",
+      headers: internalHeaders,
+      body: JSON.stringify({ email: "race@school.edu", password: "NewPassword456!" }),
+    });
+    const cookieDbFail = extractCookie(
+      rLogin4.headers.getSetCookie?.() || rLogin4.headers.get("set-cookie"),
+      REFRESH_COOKIE_NAME
+    );
+    const tokenCountBeforeFail = (await refreshCol.find({ user_id: regBody.user.user_id }).toArray()).length;
+    const origInsertOne = refreshCol.insertOne.bind(refreshCol);
+    refreshCol.insertOne = async () => {
+      throw new Error("Simulated MongoDB write outage");
+    };
+    const rDbFail = await fetch(`${ctx.baseUrl}/auth/refresh`, {
+      method: "POST",
+      headers: { ...internalHeaders, cookie: `${REFRESH_COOKIE_NAME}=${cookieDbFail}` },
+    });
+    refreshCol.insertOne = origInsertOne;
+    assert.equal(rDbFail.status, 500);
+    const dbFailText = await rDbFail.text();
+    assert.equal(dbFailText.includes("Simulated MongoDB"), false);
+    const tokenCountAfterFail = (await refreshCol.find({ user_id: regBody.user.user_id }).toArray()).length;
+    assert.equal(tokenCountAfterFail, tokenCountBeforeFail);
+
+    // Old token must remain revoked and NOT replayable after successor failure
+    const rReplayAfterDbFail = await fetch(`${ctx.baseUrl}/auth/refresh`, {
+      method: "POST",
+      headers: { ...internalHeaders, cookie: `${REFRESH_COOKIE_NAME}=${cookieDbFail}` },
+    });
+    assert.equal(rReplayAfterDbFail.status, 401);
+
+    // 5. Disabled account cannot refresh
+    const rLogin5 = await fetch(`${ctx.baseUrl}/auth/login`, {
+      method: "POST",
+      headers: internalHeaders,
+      body: JSON.stringify({ email: "race@school.edu", password: "NewPassword456!" }),
+    });
+    const cookieDisabled = extractCookie(
+      rLogin5.headers.getSetCookie?.() || rLogin5.headers.get("set-cookie"),
+      REFRESH_COOKIE_NAME
+    );
+    await ctx.dbManager.users().updateOne(
+      { user_id: regBody.user.user_id },
+      { $set: { status: "disabled" } }
+    );
+    const rDisabledRefresh = await fetch(`${ctx.baseUrl}/auth/refresh`, {
+      method: "POST",
+      headers: { ...internalHeaders, cookie: `${REFRESH_COOKIE_NAME}=${cookieDisabled}` },
+    });
+    assert.equal(rDisabledRefresh.status, 403);
+
+    // 6. Order-independent concurrency interleaving: loser runs updateMany BEFORE winner's insertOne;
+    // successor token MUST still end up revoked so no concurrent race leaves an active successor.
+    await ctx.dbManager.users().updateOne(
+      { user_id: regBody.user.user_id },
+      { $set: { status: "active" } }
+    );
+    const rLogin6 = await fetch(`${ctx.baseUrl}/auth/login`, {
+      method: "POST",
+      headers: internalHeaders,
+      body: JSON.stringify({ email: "race@school.edu", password: "NewPassword456!" }),
+    });
+    const cookieInterleave = extractCookie(
+      rLogin6.headers.getSetCookie?.() || rLogin6.headers.get("set-cookie"),
+      REFRESH_COOKIE_NAME
+    );
+
+    const origFind = refreshCol.findOne.bind(refreshCol);
+    const origInsert = refreshCol.insertOne.bind(refreshCol);
+    let readCount = 0;
+    let releaseRead;
+    const readWait = new Promise((r) => { releaseRead = r; });
+    let releaseWinnerInsert;
+    const loserDone = new Promise((r) => { releaseWinnerInsert = r; });
+
+    refreshCol.findOne = async (filter) => {
+      const doc = await origFind(filter);
+      if (filter && "token_hash" in filter && !("token_id" in filter)) {
+        readCount += 1;
+        if (readCount === 2) releaseRead();
+        else if (readCount === 1) await readWait;
+      }
+      return doc;
+    };
+    const origUpdateMany = refreshCol.updateMany.bind(refreshCol);
+    refreshCol.updateMany = async (filter, update) => {
+      const res = await origUpdateMany(filter, update);
+      releaseWinnerInsert();
+      return res;
+    };
+    refreshCol.insertOne = async (doc) => {
+      await loserDone;
+      return origInsert(doc);
+    };
+
+    const [rWin, rLose] = await Promise.all([
+      fetch(`${ctx.baseUrl}/auth/refresh`, {
+        method: "POST",
+        headers: { ...internalHeaders, cookie: `${REFRESH_COOKIE_NAME}=${cookieInterleave}` },
+      }),
+      fetch(`${ctx.baseUrl}/auth/refresh`, {
+        method: "POST",
+        headers: { ...internalHeaders, cookie: `${REFRESH_COOKIE_NAME}=${cookieInterleave}` },
+      }),
+    ]);
+
+    refreshCol.findOne = origFind;
+    refreshCol.updateMany = origUpdateMany;
+    refreshCol.insertOne = origInsert;
+
+    assert.equal(rWin.status, 401);
+    assert.equal(rLose.status, 401);
+    const latestFamilyTokens = await refreshCol.find({ user_id: regBody.user.user_id }).toArray();
+    assert.equal(
+      latestFamilyTokens.every((t) => t.revoked_at !== null),
+      true,
+      "All tokens in family including interleaved successor must be revoked"
+    );
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Auth DB outage and automatic readiness recovery transitions", async () => {
+  let dbOnline = false;
+  const memDb = createMemoryDb();
+  const fakeClient = {
+    async connect() {
+      if (!dbOnline) throw new Error("MongoDB unreachable");
+    },
+    db(name) {
+      if (name === "admin") {
+        return {
+          async command() {
+            if (!dbOnline) throw new Error("Ping failed");
+            return { ok: 1 };
+          },
+        };
+      }
+      return memDb;
+    },
+    async close() {},
+  };
+
+  const cfg = loadAuthConfig({
+    loadEnv: false,
+    mongoUri: "mongodb://127.0.0.1:27017",
+    internalServiceSecret: "outage-test-secret",
+    jwtAccessSecret: "outage-test-jwt-secret-long-enough-123",
+    enableRateLimit: false,
+  });
+  const dbManager = new AuthDatabaseManager(cfg, { clientFactory: () => fakeClient });
+  assert.equal(await dbManager.connect(), false);
+  const app = createAuthApp(cfg, dbManager);
+  const srv = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    // During outage: /ready is 503, DB-backed login fails safely with 503 (never falls back to in-memory)
+    assert.equal((await fetch(`${baseUrl}/ready`)).status, 503);
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/auth/login`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-internal-service-token": "outage-test-secret" },
+          body: JSON.stringify({ email: "x@y.com", password: "Password123!" }),
+        })
+      ).status,
+      503
+    );
+
+    // Restore MongoDB availability -> /ready automatically recovers to 200 after cooldown
+    dbOnline = true;
+    dbManager._lastReconnectAttemptAt = 0;
+    const rReady = await fetch(`${baseUrl}/ready`);
+    assert.equal(rReady.status, 200);
+    assert.equal((await rReady.json()).status, "ready");
+  } finally {
+    await new Promise((r) => srv.close(r));
+    await dbManager.close();
   }
 });

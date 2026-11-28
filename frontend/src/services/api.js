@@ -1,4 +1,4 @@
-const API_BASE_URL = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8080").replace(/\/$/, "");
+const API_BASE_URL = (import.meta.env?.VITE_API_URL || "http://127.0.0.1:8080").replace(/\/$/, "");
 
 let tokenProvider = () => null;
 let refreshHandler = null;
@@ -8,15 +8,22 @@ export function configureApiAuth({ getAccessToken, onUnauthorizedRefresh }) {
   refreshHandler = typeof onUnauthorizedRefresh === "function" ? onUnauthorizedRefresh : null;
 }
 
-async function rawFetch(path, options = {}, overrideToken = undefined) {
+async function rawFetch(path, options = {}, { overrideToken = undefined, omitAuthHeader = false } = {}) {
   const url = `${API_BASE_URL}${path}`;
-  const token = overrideToken !== undefined ? overrideToken : tokenProvider();
+  const token = omitAuthHeader
+    ? null
+    : overrideToken !== undefined
+    ? overrideToken
+    : tokenProvider();
   const headers = {
     "Content-Type": "application/json",
     "X-Requested-With": "XMLHttpRequest",
     ...(options.headers || {}),
   };
-  if (token && !headers.Authorization) {
+  if (omitAuthHeader) {
+    delete headers.Authorization;
+    delete headers.authorization;
+  } else if (token && !headers.Authorization && !headers.authorization) {
     headers.Authorization = `Bearer ${token}`;
   }
 
@@ -43,13 +50,13 @@ async function rawFetch(path, options = {}, overrideToken = undefined) {
   return { response, data };
 }
 
-async function request(path, options = {}, { skipAutoRefresh = false } = {}) {
-  let { response, data } = await rawFetch(path, options);
+async function request(path, options = {}, { skipAutoRefresh = false, omitAuthHeader = false } = {}) {
+  let { response, data } = await rawFetch(path, options, { omitAuthHeader });
 
-  if (response.status === 401 && !skipAutoRefresh && refreshHandler) {
+  if (response.status === 401 && !skipAutoRefresh && !omitAuthHeader && refreshHandler) {
     const newToken = await refreshHandler();
     if (newToken) {
-      ({ response, data } = await rawFetch(path, options, newToken));
+      ({ response, data } = await rawFetch(path, options, { overrideToken: newToken }));
     }
   }
 
@@ -140,18 +147,26 @@ export const api = {
     request(
       "/api/auth/register",
       { method: "POST", body: JSON.stringify(payload) },
-      { skipAutoRefresh: true }
+      { skipAutoRefresh: true, omitAuthHeader: true }
     ),
   login: (payload) =>
     request(
       "/api/auth/login",
       { method: "POST", body: JSON.stringify(payload) },
-      { skipAutoRefresh: true }
+      { skipAutoRefresh: true, omitAuthHeader: true }
     ),
   refreshSession: () =>
-    request("/api/auth/refresh", { method: "POST", body: JSON.stringify({}) }, { skipAutoRefresh: true }),
+    request(
+      "/api/auth/refresh",
+      { method: "POST", body: JSON.stringify({}) },
+      { skipAutoRefresh: true, omitAuthHeader: true }
+    ),
   logout: () =>
-    request("/api/auth/logout", { method: "POST", body: JSON.stringify({}) }, { skipAutoRefresh: true }),
+    request(
+      "/api/auth/logout",
+      { method: "POST", body: JSON.stringify({}) },
+      { skipAutoRefresh: true, omitAuthHeader: true }
+    ),
   getMe: () => request("/api/auth/me"),
   changePassword: (payload) =>
     request("/api/auth/change-password", {

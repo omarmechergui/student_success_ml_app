@@ -32,8 +32,14 @@ function matchesFilter(doc, filter = {}) {
       if ("$regex" in val && (typeof actual !== "string" || !new RegExp(val.$regex, val.$options || "").test(actual))) {
         return false;
       }
+      if ("$gt" in val) {
+        const aTime = actual instanceof Date ? actual.getTime() : actual;
+        const bTime = val.$gt instanceof Date ? val.$gt.getTime() : val.$gt;
+        if (actual === null || actual === undefined || !(aTime > bTime)) return false;
+      }
       if ("$gte" in val && !(actual >= val.$gte)) return false;
       if ("$lte" in val && !(actual <= val.$lte)) return false;
+      if ("$ne" in val && actual === val.$ne) return false;
     } else if (actual !== val) {
       return false;
     }
@@ -69,12 +75,12 @@ class MemoryCollection {
   }
   async updateOne(filter, update) {
     const doc = this.docs.find((d) => matchesFilter(d, filter));
-    if (!doc) return { matchedCount: 0 };
+    if (!doc) return { matchedCount: 0, modifiedCount: 0 };
     if (update.$set) Object.assign(doc, structuredClone(update.$set));
     if (update.$inc) {
       for (const [k, v] of Object.entries(update.$inc)) doc[k] = Number(doc[k] || 0) + v;
     }
-    return { matchedCount: 1 };
+    return { matchedCount: 1, modifiedCount: 1 };
   }
   async updateMany(filter, update) {
     let count = 0;
@@ -141,7 +147,7 @@ function createStubMlApp(internalSecret) {
   const app = express();
   app.use(express.json());
   app.use((req, res, next) => {
-    if (req.path !== "/api/health" && req.get("x-internal-service-token") !== internalSecret) {
+    if (!["/api/health", "/health", "/ready"].includes(req.path) && req.get("x-internal-service-token") !== internalSecret) {
       return res.status(403).json({ detail: "Forbidden" });
     }
     return next();
@@ -155,6 +161,7 @@ function createStubMlApp(internalSecret) {
       available_models: ["Random Forest"],
     })
   );
+  app.get("/ready", (_req, res) => res.json({ status: "ready", dataset: "student_data_original.csv" }));
   app.get("/api/dashboard", (_req, res) =>
     res.json({
       kpis: { total_students: 395, successful_students: 265, at_risk_students: 130, success_rate: 67.1 },
@@ -463,6 +470,375 @@ test("API Gateway orchestration, spoofed-header stripping, Guest/User/Admin RBAC
     assert.equal(rBadGw.status, 400);
     assert.equal(rBadGw.headers.get("x-frame-options"), "DENY");
     assert.equal((await rBadGw.json()).detail, "Malformed JSON request body.");
+  } finally {
+    await gwSrv.close();
+    await mlSrv.close();
+    if (histSrv) await histSrv.close();
+    await authSrv.close();
+  }
+});
+
+test("Refresh and logout flows work via Gateway with expired Bearer token while enforcing CSRF and protected-route JWT checks", async () => {
+  const sharedSecret = "gw-refresh-secret-test";
+  const jwtSecret = "gw-refresh-jwt-secret-long-enough-123";
+  const memDb = createMemoryDb();
+  const jwt = (await import("jsonwebtoken")).default;
+
+  const authCfg = loadAuthConfig({
+    loadEnv: false,
+    internalServiceSecret: sharedSecret,
+    jwtAccessSecret: jwtSecret,
+    enableRateLimit: false,
+  });
+  const authDb = new AuthDatabaseManager(authCfg, { memoryDb: memDb });
+  await authDb.ensureIndexes();
+  const authSrv = await listen(createAuthApp(authCfg, authDb));
+
+  const histCfg = loadHistoryConfig({ loadEnv: false, internalServiceSecret: sharedSecret });
+  const histDb = new HistoryDatabaseManager(histCfg, { memoryDb: memDb });
+  await histDb.ensureIndexes();
+  const histSrv = await listen(createHistoryApp(histCfg, histDb));
+
+  const mlSrv = await listen(createStubMlApp(sharedSecret));
+  const gwCfg = loadGatewayConfig({
+    loadEnv: false,
+    authServiceUrl: authSrv.url,
+    mlServiceUrl: mlSrv.url,
+    historyServiceUrl: histSrv.url,
+    internalServiceSecret: sharedSecret,
+    jwtAccessSecret: jwtSecret,
+    enableRateLimit: false,
+  });
+  const gwSrv = await listen(createGatewayApp(gwCfg));
+
+  const extractRefreshCookie = (res) => {
+    const rawList = res.headers.getSetCookie ? res.headers.getSetCookie() : [res.headers.get("set-cookie")].filter(Boolean);
+    const match = rawList.find((c) => c.startsWith("ss_refresh_token="));
+    if (!match) return { value: null, raw: null };
+    return { value: match.split(";")[0].slice("ss_refresh_token=".length), raw: match };
+  };
+
+  try {
+    // Register user via Gateway
+    const rReg = await fetch(`${gwSrv.url}/api/auth/register`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://localhost:5173",
+      },
+      body: JSON.stringify({
+        email: "refreshuser@school.edu",
+        display_name: "Refresh User",
+        password: "Password123!",
+      }),
+    });
+    assert.equal(rReg.status, 201);
+    const regData = await rReg.json();
+    const cookie1 = extractRefreshCookie(rReg);
+    assert.ok(cookie1.value);
+    assert.ok(cookie1.raw.includes("HttpOnly"));
+
+    // Craft an expired access token for the same user
+    const expiredJwt = jwt.sign(
+      { role: "user", ver: 1, jti: "tok_expired" },
+      jwtSecret,
+      {
+        algorithm: "HS256",
+        subject: regData.user.user_id,
+        issuer: gwCfg.jwtIssuer,
+        audience: gwCfg.jwtAudience,
+        expiresIn: -60,
+      }
+    );
+
+    // 1. Protected routes reject expired JWT with 401
+    for (const protectedPath of ["/api/auth/me", "/api/predictions/history", "/api/predictions/stats"]) {
+      const rProtected = await fetch(`${gwSrv.url}${protectedPath}`, {
+        headers: { authorization: `Bearer ${expiredJwt}` },
+      });
+      assert.equal(rProtected.status, 401, `Expected 401 on ${protectedPath} with expired JWT`);
+    }
+
+    // 2. Refresh succeeds with valid cookie EVEN IF an expired Bearer token is sent on /api/auth/refresh
+    const rRefresh1 = await fetch(`${gwSrv.url}/api/auth/refresh`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-requested-with": "XMLHttpRequest",
+        origin: "http://localhost:5173",
+        authorization: `Bearer ${expiredJwt}`,
+        cookie: `ss_refresh_token=${cookie1.value}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(rRefresh1.status, 200);
+    const refData1 = await rRefresh1.json();
+    assert.ok(refData1.access_token && refData1.access_token !== expiredJwt);
+    const cookie2 = extractRefreshCookie(rRefresh1);
+    assert.ok(cookie2.value && cookie2.value !== cookie1.value);
+    assert.ok(cookie2.raw.includes("HttpOnly"));
+
+    // 3. New access token works on protected endpoint; old expired token stays rejected
+    assert.equal(
+      (await fetch(`${gwSrv.url}/api/auth/me`, { headers: { authorization: `Bearer ${refData1.access_token}` } })).status,
+      200
+    );
+    assert.equal(
+      (await fetch(`${gwSrv.url}/api/auth/me`, { headers: { authorization: `Bearer ${expiredJwt}` } })).status,
+      401
+    );
+
+    // 4. Old refresh token was revoked -> replay returns 401 and revokes family
+    const rReplay = await fetch(`${gwSrv.url}/auth/refresh`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://localhost:5173",
+        cookie: `ss_refresh_token=${cookie1.value}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(rReplay.status, 401);
+
+    // 5. Missing or invalid refresh cookie rejected
+    const rMissingCookie = await fetch(`${gwSrv.url}/api/auth/refresh`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "http://localhost:5173" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(rMissingCookie.status, 401);
+
+    const rInvalidCookie = await fetch(`${gwSrv.url}/api/auth/refresh`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://localhost:5173",
+        cookie: "ss_refresh_token=totally-invalid-token",
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(rInvalidCookie.status, 401);
+
+    // 6. Cross-site & form-encoded requests rejected even on refresh/logout
+    const rCrossSite = await fetch(`${gwSrv.url}/api/auth/refresh`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "sec-fetch-site": "cross-site",
+        origin: "https://evil.example",
+        cookie: `ss_refresh_token=${cookie2.value}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(rCrossSite.status, 403);
+
+    const rForm = await fetch(`${gwSrv.url}/api/auth/refresh`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        origin: "http://localhost:5173",
+        cookie: `ss_refresh_token=${cookie2.value}`,
+      },
+      body: "a=1",
+    });
+    assert.equal(rForm.status, 415);
+
+    // 7. Re-login and test /auth/refresh (without /api prefix) and logout with expired Bearer token + without token
+    const rLogin = await fetch(`${gwSrv.url}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "http://localhost:5173" },
+      body: JSON.stringify({ email: "refreshuser@school.edu", password: "Password123!" }),
+    });
+    assert.equal(rLogin.status, 200);
+    const cookie3 = extractRefreshCookie(rLogin);
+
+    const rRefreshAlias = await fetch(`${gwSrv.url}/auth/refresh`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://localhost:5173",
+        authorization: `Bearer ${expiredJwt}`,
+        cookie: `ss_refresh_token=${cookie3.value}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(rRefreshAlias.status, 200);
+    const cookie4 = extractRefreshCookie(rRefreshAlias);
+
+    const rLogoutWithExpiredJwt = await fetch(`${gwSrv.url}/api/auth/logout`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://localhost:5173",
+        authorization: `Bearer ${expiredJwt}`,
+        cookie: `ss_refresh_token=${cookie4.value}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(rLogoutWithExpiredJwt.status, 200);
+    assert.equal((await rLogoutWithExpiredJwt.json()).logged_out, true);
+
+    const rLogoutAliasNoToken = await fetch(`${gwSrv.url}/auth/logout`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://localhost:5173",
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(rLogoutAliasNoToken.status, 200);
+
+    // After logout, cookie4 is revoked
+    const rAfterLogout = await fetch(`${gwSrv.url}/api/auth/refresh`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://localhost:5173",
+        cookie: `ss_refresh_token=${cookie4.value}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(rAfterLogout.status, 401);
+  } finally {
+    await gwSrv.close();
+    await mlSrv.close();
+    await histSrv.close();
+    await authSrv.close();
+  }
+});
+
+test("CORS restriction to configured origins and active rate limiting", async () => {
+  const sharedSecret = "gw-cors-rl-secret-test";
+  const jwtSecret = "gw-cors-rl-jwt-secret-long-enough-123";
+  const memDb = createMemoryDb();
+
+  const authCfg = loadAuthConfig({
+    loadEnv: false,
+    internalServiceSecret: sharedSecret,
+    jwtAccessSecret: jwtSecret,
+    enableRateLimit: false,
+  });
+  const authDb = new AuthDatabaseManager(authCfg, { memoryDb: memDb });
+  await authDb.ensureIndexes();
+  const authSrv = await listen(createAuthApp(authCfg, authDb));
+
+  const histCfg = loadHistoryConfig({ loadEnv: false, internalServiceSecret: sharedSecret });
+  const histDb = new HistoryDatabaseManager(histCfg, { memoryDb: memDb });
+  await histDb.ensureIndexes();
+  const histSrv = await listen(createHistoryApp(histCfg, histDb));
+
+  const mlSrv = await listen(createStubMlApp(sharedSecret));
+  const gwCfg = loadGatewayConfig({
+    loadEnv: false,
+    authServiceUrl: authSrv.url,
+    mlServiceUrl: mlSrv.url,
+    historyServiceUrl: histSrv.url,
+    internalServiceSecret: sharedSecret,
+    jwtAccessSecret: jwtSecret,
+    corsOrigins: "http://localhost:5173",
+    enableRateLimit: true,
+  });
+  const gwSrv = await listen(createGatewayApp(gwCfg));
+
+  try {
+    // Allowed CORS origin receives Access-Control-Allow-Origin
+    const rAllowedCors = await fetch(`${gwSrv.url}/api/health`, {
+      headers: { origin: "http://localhost:5173" },
+    });
+    assert.equal(rAllowedCors.status, 200);
+    assert.equal(rAllowedCors.headers.get("access-control-allow-origin"), "http://localhost:5173");
+
+    // Unconfigured origin does NOT receive Access-Control-Allow-Origin
+    const rBlockedCors = await fetch(`${gwSrv.url}/api/health`, {
+      headers: { origin: "https://evil.example" },
+    });
+    assert.equal(rBlockedCors.status, 200);
+    assert.equal(rBlockedCors.headers.get("access-control-allow-origin"), null);
+
+    // Auth rate limiter returns 429 after 40 requests in window
+    let saw429 = false;
+    for (let i = 0; i < 42; i += 1) {
+      const r = await fetch(`${gwSrv.url}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "http://localhost:5173" },
+        body: JSON.stringify({ email: "nobody@school.edu", password: "WrongPassword123!" }),
+      });
+      if (r.status === 429) {
+        saw429 = true;
+        break;
+      }
+    }
+    assert.equal(saw429, true, "Gateway auth rate limiter must trigger HTTP 429");
+  } finally {
+    await gwSrv.close();
+    await mlSrv.close();
+    await histSrv.close();
+    await authSrv.close();
+  }
+});
+
+test("Gateway production config fails closed on placeholders/wildcards and /api/health degrades when any downstream service is down", async () => {
+  assert.throws(() => loadGatewayConfig({ loadEnv: false, nodeEnv: "production" }), /JWT_ACCESS_SECRET/);
+  assert.throws(
+    () =>
+      loadGatewayConfig({
+        loadEnv: false,
+        nodeEnv: "production",
+        jwtAccessSecret: "StrongEnoughProdSecretWith32PlusCharacters!",
+        internalServiceSecret: "change-me-dev-only-internal-secret",
+      }),
+    /INTERNAL_SERVICE_SECRET/
+  );
+  assert.throws(
+    () =>
+      loadGatewayConfig({
+        loadEnv: false,
+        nodeEnv: "production",
+        jwtAccessSecret: "StrongEnoughProdSecretWith32PlusCharacters!",
+        internalServiceSecret: "StrongInternalSecret123!",
+        corsOrigins: "*",
+      }),
+    /CORS_ORIGINS/
+  );
+
+  const sharedSecret = "gw-health-secret-test";
+  const jwtSecret = "gw-health-jwt-secret-long-enough-123";
+  const memDb = createMemoryDb();
+
+  const authCfg = loadAuthConfig({ loadEnv: false, internalServiceSecret: sharedSecret, jwtAccessSecret: jwtSecret, enableRateLimit: false });
+  const authDb = new AuthDatabaseManager(authCfg, { memoryDb: memDb });
+  await authDb.ensureIndexes();
+  const authSrv = await listen(createAuthApp(authCfg, authDb));
+
+  const histCfg = loadHistoryConfig({ loadEnv: false, internalServiceSecret: sharedSecret });
+  const histDb = new HistoryDatabaseManager(histCfg, { memoryDb: memDb });
+  await histDb.ensureIndexes();
+  let histSrv = await listen(createHistoryApp(histCfg, histDb));
+
+  const mlSrv = await listen(createStubMlApp(sharedSecret));
+  const gwCfg = loadGatewayConfig({
+    loadEnv: false,
+    authServiceUrl: authSrv.url,
+    mlServiceUrl: mlSrv.url,
+    historyServiceUrl: histSrv.url,
+    internalServiceSecret: sharedSecret,
+    jwtAccessSecret: jwtSecret,
+    enableRateLimit: false,
+  });
+  const gwSrv = await listen(createGatewayApp(gwCfg));
+
+  try {
+    // All services up -> /api/health and /api/ready return 200
+    assert.equal((await fetch(`${gwSrv.url}/api/health`)).status, 200);
+    assert.equal((await fetch(`${gwSrv.url}/api/ready`)).status, 200);
+
+    // Stop History Service -> Gateway /api/health and /api/ready MUST report degraded/503 (never false healthy)
+    await histSrv.close();
+    histSrv = null;
+    const rDegraded = await fetch(`${gwSrv.url}/api/health`);
+    assert.equal(rDegraded.status, 503);
+    assert.equal((await rDegraded.json()).status, "degraded");
+    assert.equal((await fetch(`${gwSrv.url}/api/ready`)).status, 503);
   } finally {
     await gwSrv.close();
     await mlSrv.close();

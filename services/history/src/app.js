@@ -25,13 +25,42 @@ export function createHistoryApp(config, dbManager) {
   app.set("query parser", "simple");
   app.use(express.json({ limit: "64kb" }));
 
+  if (config.enableAccessLog) {
+    app.use((req, res, next) => {
+      const start = Date.now();
+      res.on("finish", () => {
+        console.log(
+          JSON.stringify({
+            timestamp: new Date().toISOString(),
+            level: res.statusCode >= 500 ? "error" : "info",
+            service: "prediction-history-service",
+            correlation_id: req.get("x-correlation-id") || null,
+            method: req.method,
+            path: req.path,
+            status: res.statusCode,
+            duration_ms: Date.now() - start,
+          })
+        );
+      });
+      next();
+    });
+  }
+
   app.get("/health", async (_req, res) => {
-    const db = await dbManager.getStatus();
+    const db = await dbManager.getStatus({ reconnect: true });
     res.json({
       service: "prediction-history-service",
       status: db.connected ? "ok" : "degraded",
       database: db,
     });
+  });
+
+  app.get("/ready", async (_req, res) => {
+    const db = await dbManager.getStatus({ reconnect: true });
+    if (!db.connected) {
+      return res.status(503).json({ service: "prediction-history-service", status: "not_ready", database: db });
+    }
+    return res.status(200).json({ service: "prediction-history-service", status: "ready", database: db });
   });
 
   // Fail closed: require internal service secret on all non-health routes unless explicitly disabled for isolated tests
@@ -72,7 +101,10 @@ export function createHistoryApp(config, dbManager) {
     return next();
   };
 
-  const requireDb = (_req, res, next) => {
+  const requireDb = async (_req, res, next) => {
+    if (!dbManager.connected) {
+      await dbManager.ensureConnected();
+    }
     if (!dbManager.connected) {
       return res.status(503).json({ detail: dbManager._message || "MongoDB is currently unreachable." });
     }

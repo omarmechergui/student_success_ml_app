@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { api, configureApiAuth } from "../services/api";
+import { createSessionCoordinator } from "../utils/sessionSync";
 
 const AuthContext = createContext(null);
 const SESSION_HINT_KEY = "ss_has_session";
@@ -10,19 +11,23 @@ export function AuthProvider({ children }) {
   const [authReady, setAuthReady] = useState(false);
 
   const tokenRef = useRef(null);
-  const refreshInFlightRef = useRef(null);
+  const coordinatorRef = useRef(null);
 
   const applySession = useCallback((sessionData) => {
     const nextToken = sessionData?.access_token || null;
     const nextUser = sessionData?.user || null;
+    if (!nextToken || !nextUser) {
+      tokenRef.current = null;
+      setAccessToken(null);
+      setUser(null);
+      sessionStorage.removeItem(SESSION_HINT_KEY);
+      window.dispatchEvent(new Event("db-status-changed"));
+      return;
+    }
     tokenRef.current = nextToken;
     setAccessToken(nextToken);
     setUser(nextUser);
-    if (nextToken && nextUser) {
-      sessionStorage.setItem(SESSION_HINT_KEY, "1");
-    } else {
-      sessionStorage.removeItem(SESSION_HINT_KEY);
-    }
+    sessionStorage.setItem(SESSION_HINT_KEY, "1");
     window.dispatchEvent(new Event("db-status-changed"));
   }, []);
 
@@ -34,24 +39,23 @@ export function AuthProvider({ children }) {
     window.dispatchEvent(new Event("db-status-changed"));
   }, []);
 
+  if (!coordinatorRef.current) {
+    coordinatorRef.current = createSessionCoordinator({
+      refreshFn: () => api.refreshSession(),
+      onSessionUpdated: (sessionData) => applySession(sessionData),
+      onSessionCleared: () => clearSession(),
+    });
+  }
+
+  useEffect(() => {
+    return () => {
+      coordinatorRef.current?.close();
+    };
+  }, []);
+
   const refresh = useCallback(async () => {
-    if (refreshInFlightRef.current) {
-      return refreshInFlightRef.current;
-    }
-    refreshInFlightRef.current = (async () => {
-      try {
-        const res = await api.refreshSession();
-        applySession(res);
-        return res.access_token || null;
-      } catch {
-        clearSession();
-        return null;
-      } finally {
-        refreshInFlightRef.current = null;
-      }
-    })();
-    return refreshInFlightRef.current;
-  }, [applySession, clearSession]);
+    return coordinatorRef.current.coordinateRefresh(tokenRef.current);
+  }, []);
 
   useEffect(() => {
     configureApiAuth({
@@ -81,6 +85,7 @@ export function AuthProvider({ children }) {
     async ({ email, password }) => {
       const res = await api.login({ email, password });
       applySession(res);
+      coordinatorRef.current.notifyLogin(res);
       return res.user;
     },
     [applySession]
@@ -90,6 +95,7 @@ export function AuthProvider({ children }) {
     async ({ email, display_name, password }) => {
       const res = await api.register({ email, display_name, password });
       applySession(res);
+      coordinatorRef.current.notifyLogin(res);
       return res.user;
     },
     [applySession]
@@ -102,6 +108,7 @@ export function AuthProvider({ children }) {
       // Clear client state even if network failed
     } finally {
       clearSession();
+      coordinatorRef.current.notifyLogout();
     }
   }, [clearSession]);
 

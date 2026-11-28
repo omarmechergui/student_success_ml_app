@@ -49,16 +49,46 @@ export function createAuthApp(config, dbManager) {
   const app = express();
   app.disable("x-powered-by");
   app.set("query parser", "simple");
+  app.set("trust proxy", config.trustProxy ?? false);
   app.use(express.json({ limit: "16kb" }));
   app.use(cookieParser());
 
-  app.get("/health", (_req, res) => {
-    const db = dbManager.getStatus();
+  if (config.enableAccessLog) {
+    app.use((req, res, next) => {
+      const start = Date.now();
+      res.on("finish", () => {
+        console.log(
+          JSON.stringify({
+            timestamp: new Date().toISOString(),
+            level: res.statusCode >= 500 ? "error" : "info",
+            service: "auth-service",
+            correlation_id: req.get("x-correlation-id") || null,
+            method: req.method,
+            path: req.path,
+            status: res.statusCode,
+            duration_ms: Date.now() - start,
+          })
+        );
+      });
+      next();
+    });
+  }
+
+  app.get("/health", async (_req, res) => {
+    const db = await dbManager.getStatus({ verifyLive: true, reconnect: true });
     res.json({
       service: "auth-service",
       status: db.connected ? "ok" : "degraded",
       database: db,
     });
+  });
+
+  app.get("/ready", async (_req, res) => {
+    const db = await dbManager.getStatus({ verifyLive: true, reconnect: true });
+    if (!db.connected) {
+      return res.status(503).json({ service: "auth-service", status: "not_ready", database: db });
+    }
+    return res.status(200).json({ service: "auth-service", status: "ready", database: db });
   });
 
   // Fail closed: require internal service secret on all non-health routes unless explicitly disabled for isolated tests
@@ -123,6 +153,9 @@ export function createAuthApp(config, dbManager) {
   // Internal session state lookup for Gateway real-time revocation/status checks
   app.get("/internal/users/:userId/session-state", async (req, res) => {
     if (!dbManager.connected) {
+      await dbManager.ensureConnected();
+    }
+    if (!dbManager.connected) {
       return res.status(503).json({ detail: "Authentication database is unavailable." });
     }
     const targetId = String(req.params.userId || "").trim();
@@ -145,7 +178,10 @@ export function createAuthApp(config, dbManager) {
     }
   });
 
-  const requireDb = (_req, res, next) => {
+  const requireDb = async (_req, res, next) => {
+    if (!dbManager.connected) {
+      await dbManager.ensureConnected();
+    }
     if (!dbManager.connected) {
       return res.status(503).json({ detail: "Authentication database is unavailable." });
     }
@@ -193,13 +229,13 @@ export function createAuthApp(config, dbManager) {
     return next();
   };
 
-  const issueSessionTokens = async (user, res, familyId = null) => {
+  const issueSessionTokens = async (user, res, familyId = null, tokenIdOverride = null) => {
     const accessToken = signAccessToken(user, config);
     const { rawToken, tokenHash } = generateRefreshTokenSecret();
     const now = new Date();
     const expiresAt = new Date(now.getTime() + config.refreshTokenTtlDays * 24 * 60 * 60 * 1000);
     const fam = familyId || `fam_${crypto.randomUUID().replaceAll("-", "")}`;
-    const tokenId = `rt_${crypto.randomUUID().replaceAll("-", "")}`;
+    const tokenId = tokenIdOverride || `rt_${crypto.randomUUID().replaceAll("-", "")}`;
 
     await dbManager.refreshTokens().insertOne({
       token_id: tokenId,
@@ -358,7 +394,7 @@ export function createAuthApp(config, dbManager) {
     }
   });
 
-  // 3. POST /auth/refresh (rotation + reuse detection)
+  // 3. POST /auth/refresh (atomic one-time consumption + rotation + reuse detection)
   app.post("/auth/refresh", authLimiter, validateCsrfOrigin, requireDb, async (req, res) => {
     try {
       const rawToken = req.cookies?.[REFRESH_COOKIE_NAME];
@@ -398,16 +434,76 @@ export function createAuthApp(config, dbManager) {
         return res.status(403).json({ detail: "Account is inactive or unavailable." });
       }
 
-      const newSession = await issueSessionTokens(user, res, tokenDoc.family_id);
-      await dbManager.refreshTokens().updateOne(
-        { token_id: tokenDoc.token_id },
-        { $set: { revoked_at: now, replaced_by_token_id: newSession._tokenId } }
+      // Atomic compare-and-set consumption: only one request can transition an unrevoked,
+      // unexpired refresh token to consumed and receive permission to issue a successor.
+      const replacementTokenId = `rt_${crypto.randomUUID().replaceAll("-", "")}`;
+      const consumeResult = await dbManager.refreshTokens().updateOne(
+        {
+          token_id: tokenDoc.token_id,
+          token_hash: tokenHash,
+          revoked_at: null,
+          expires_at: { $gt: now },
+        },
+        {
+          $set: {
+            revoked_at: now,
+            replaced_by_token_id: replacementTokenId,
+          },
+        }
       );
 
-      return res.json({
-        user: serializeUser(user),
-        ...publicSessionFields(newSession),
-      });
+      if (consumeResult?.matchedCount !== 1 || consumeResult?.modifiedCount !== 1) {
+        const latestDoc = await dbManager.refreshTokens().findOne({
+          token_id: tokenDoc.token_id,
+          token_hash: tokenHash,
+        });
+        if (latestDoc?.revoked_at) {
+          // Concurrent reuse detected: mark parent compromised and revoke the entire refresh-token family
+          await dbManager.refreshTokens().updateOne(
+            { token_id: tokenDoc.token_id },
+            { $set: { reuse_detected_at: now } }
+          );
+          await dbManager.refreshTokens().updateMany(
+            { family_id: tokenDoc.family_id, revoked_at: null },
+            { $set: { revoked_at: now } }
+          );
+          clearRefreshCookie(res, config);
+          return res.status(401).json({ detail: "Refresh token reuse detected. Session family revoked." });
+        }
+        clearRefreshCookie(res, config);
+        if (latestDoc && new Date(latestDoc.expires_at) <= now) {
+          return res.status(401).json({ detail: "Refresh token expired." });
+        }
+        return res.status(401).json({ detail: "Invalid refresh session." });
+      }
+
+      // Old token is now permanently consumed (never reactivated). If successor creation fails,
+      // clear cookie and fail safely without exposing internal database errors.
+      try {
+        const newSession = await issueSessionTokens(
+          user,
+          res,
+          tokenDoc.family_id,
+          replacementTokenId
+        );
+        // Guard against an interleaving where a concurrent loser ran updateMany before our insertOne
+        const parentState = await dbManager.refreshTokens().findOne({ token_id: tokenDoc.token_id });
+        if (parentState?.reuse_detected_at) {
+          await dbManager.refreshTokens().updateMany(
+            { family_id: tokenDoc.family_id, revoked_at: null },
+            { $set: { revoked_at: new Date() } }
+          );
+          clearRefreshCookie(res, config);
+          return res.status(401).json({ detail: "Refresh token reuse detected. Session family revoked." });
+        }
+        return res.json({
+          user: serializeUser(user),
+          ...publicSessionFields(newSession),
+        });
+      } catch {
+        clearRefreshCookie(res, config);
+        return res.status(500).json({ detail: "Token refresh failed." });
+      }
     } catch {
       return res.status(500).json({ detail: "Token refresh failed." });
     }
@@ -482,8 +578,13 @@ export function createAuthApp(config, dbManager) {
   // 7. Admin: List users
   app.get("/admin/users", authenticateUser, requireAdmin, async (req, res) => {
     try {
-      const limit = Math.min(Math.max(1, Number(req.query.limit || 20)), 100);
-      const offset = Math.max(0, Number(req.query.offset || 0));
+      const rawLimit = Number(req.query.limit ?? 20);
+      const rawOffset = Number(req.query.offset ?? 0);
+      if (!Number.isFinite(rawLimit) || !Number.isFinite(rawOffset)) {
+        return res.status(400).json({ detail: "limit and offset must be valid numbers." });
+      }
+      const limit = Math.min(Math.max(1, Math.trunc(rawLimit)), 100);
+      const offset = Math.max(0, Math.trunc(rawOffset));
       const search = String(req.query.search || "").trim().slice(0, 80);
       const roleFilter = String(req.query.role || "").trim();
       const statusFilter = String(req.query.status || "").trim();

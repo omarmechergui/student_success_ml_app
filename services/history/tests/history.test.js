@@ -281,8 +281,41 @@ test("History Service handles offline database gracefully (503)", async () => {
   }
 });
 
-test("History Service security regressions: fail-closed secret, prototype/bloated key guards, JSON error handler", async () => {
+test("History Service security regressions: fail-closed secret, production config checks, prototype/bloated key guards, JSON error handler", async () => {
   assert.throws(() => loadHistoryConfig({ loadEnv: false, nodeEnv: "production" }), /INTERNAL_SERVICE_SECRET/);
+  assert.throws(
+    () =>
+      loadHistoryConfig({
+        loadEnv: false,
+        nodeEnv: "production",
+        internalServiceSecret: "StrongInternalSecret123!",
+        mongoUri: "",
+      }),
+    /MONGODB_URI/
+  );
+  assert.throws(
+    () =>
+      loadHistoryConfig({
+        loadEnv: false,
+        nodeEnv: "production",
+        internalServiceSecret: "StrongInternalSecret123!",
+        mongoUri: "mongodb://127.0.0.1:27017",
+      }),
+    /Localhost MONGODB_URI/
+  );
+  assert.throws(
+    () =>
+      new HistoryDatabaseManager(
+        loadHistoryConfig({
+          loadEnv: false,
+          nodeEnv: "production",
+          internalServiceSecret: "StrongInternalSecret123!",
+          mongoUri: "mongodb://mongo-prod.internal:27017",
+        }),
+        { memoryDb: createMemoryDb() }
+      ),
+    /In-memory database cannot be used in production/
+  );
 
   const noSecretCfg = loadHistoryConfig({ loadEnv: false, internalServiceSecret: "" });
   const noSecretDb = new HistoryDatabaseManager(noSecretCfg, { memoryDb: createMemoryDb() });
@@ -329,5 +362,60 @@ test("History Service security regressions: fail-closed secret, prototype/bloate
     assert.equal(rBloat.status, 422);
   } finally {
     await ctx.close();
+  }
+});
+
+test("History DB outage and automatic readiness recovery transitions", async () => {
+  let dbOnline = false;
+  const memDb = createMemoryDb();
+  const fakeClient = {
+    async connect() {
+      if (!dbOnline) throw new Error("MongoDB unreachable");
+    },
+    db(name) {
+      if (name === "admin") {
+        return {
+          async command() {
+            if (!dbOnline) throw new Error("Ping failed");
+            return { ok: 1 };
+          },
+        };
+      }
+      return memDb;
+    },
+    async close() {},
+  };
+
+  const cfg = loadHistoryConfig({
+    loadEnv: false,
+    mongoUri: "mongodb://127.0.0.1:27017",
+    internalServiceSecret: "hist-outage-secret",
+  });
+  const dbManager = new HistoryDatabaseManager(cfg, { clientFactory: () => fakeClient });
+  assert.equal(await dbManager.connect(), false);
+  const app = createHistoryApp(cfg, dbManager);
+  const srv = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    assert.equal((await fetch(`${baseUrl}/ready`)).status, 503);
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/predictions/history`, {
+          headers: { "x-internal-service-token": "hist-outage-secret", "x-actor-role": "user", "x-actor-id": "usr_1" },
+        })
+      ).status,
+      503
+    );
+
+    dbOnline = true;
+    dbManager._lastReconnectAttemptAt = 0;
+    const rReady = await fetch(`${baseUrl}/ready`);
+    assert.equal(rReady.status, 200);
+    assert.equal((await rReady.json()).status, "ready");
+  } finally {
+    await new Promise((r) => srv.close(r));
+    await dbManager.close();
   }
 });
